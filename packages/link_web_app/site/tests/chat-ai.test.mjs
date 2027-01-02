@@ -197,35 +197,97 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await emit("ChatHere", "old", ["peer"], [["L", "Listens"]]);
     assert(await read('document.querySelector("#dialog-body button").disabled'));
     await tap("#dialog-body button:nth-child(2)");
+    await read(`new Promise((ok, no) => {
+      let n = 0;
+      const f = () => document.querySelector("#dialog-title")?.textContent === "更换 AI" ? ok()
+        : ++n > 120 ? no(Error("picker timeout")) : setTimeout(f, 20);
+      f();
+    })`);
     await emit("HydrateLink", { ...link, may_remove: false });
-    await tap(".choices .danger");
+    await tap("#dialog-body button:nth-child(2)");
     assert.deepEqual(await commands("DisconnectLink"), []);
     assert(!await visible("#chat-dialog"));
     assert.deepEqual(await read("copied"), ["updated", "latest"]);
   });
 
-  await t.test("changing the AI copies words for another one in the same press, and leaves the one there without them", async () => {
-    await mount();
+  await t.test("changing the AI opens the picker and only disconnects the old AI after copy or Comma succeeds", async () => {
+    await mount({ assets: { comma: "/comma.mjs" } });
     await resume();
     await emit("HydrateLink", { ...myAI, may_remove: true });
-    const change = async () => {
+    await run(`gives = ({ t, a: [place] }) => chat.receive({ t: "Gives", a: t === "WordsFor"
+      ? [place, "WordsOf", "L", "echo mlk3_rep_123456 | monoid-link room join", "20000"]
+      : [place, "LinkOf", place, link, "20000"] })`);
+    const openPicker = async () => {
       await tap("#more");
       await tap("#dialog-body .member");
       await tap("#dialog-body button:first-child");
-      await tap(".choices .danger");
+      await read(`new Promise((ok, no) => {
+        let n = 0;
+        const step = () => document.querySelector("#dialog-title")?.textContent === "更换 AI" ? ok(true)
+          : ++n > 120 ? no(Error(document.querySelector("#chat-dialog")?.textContent || "timeout"))
+          : requestAnimationFrame(step);
+        step();
+      })`);
     };
+    // Cancelling the picker keeps old AI intact
+    await openPicker();
+    await tap("#dialog-close");
+    assert.deepEqual(await commands("DisconnectLink"), []);
+    // Local AI copy failure keeps old AI intact
     await run('window.yes = gives; gives = ({ a: [place] }) => chat.receive({ t: "GivesNot", a: [place, "WordsOf", "", "try later"] })');
-    await change();
+    await openPicker();
+    await tap("#dialog-body button:nth-child(2)");
     assert.deepEqual(await read("copied"), []);
     assert.deepEqual(await commands("DisconnectLink"), []);
     assert.equal(await read("document.querySelector('#chat-note').innerText"), "try later");
+    // Comma join failure keeps old AI intact
+    await run(`(async () => {
+      const m = await import("/comma.mjs");
+      m.setCommaSession({ token: "cm_tok_rep", commaOrigin: "https://salix.comma.surf" });
+      window.origFetch = window.fetch.bind(window);
+      window.commaFail = true;
+      window.fetch = async (url, init) => {
+        if (String(url).endsWith("/v1/comma/monoid-link/join")) {
+          if (window.commaFail) return new Response(JSON.stringify({ error: "server_error" }), { status: 500, headers: { "Content-Type": "application/json" } });
+          return new Response(JSON.stringify({ session_id: "s_rep", status: "joined" }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return window.origFetch(url, init);
+      };
+    })()`);
     await run('gives = cmd => { yes({ t: cmd.t, a: cmd.a }); }');
-    await change();
-    assert.deepEqual(await read("[copied, activeCopy]"), [["instructions"], true]);
+    await openPicker();
+    await tap("#dialog-body button:first-child");
+    await read(`new Promise((ok, no) => {
+      let n = 0;
+      const f = () => document.querySelector("#dialog-body")?.textContent.includes("暂时没能加入") ? ok()
+        : ++n > 150 ? no(Error("comma fail timeout: " + document.querySelector("#chat-dialog")?.textContent))
+        : setTimeout(f, 20);
+      f();
+    })`);
+    assert.deepEqual(await commands("DisconnectLink"), []);
+    await tap("#dialog-close");
+    // Local AI copy success disconnects old AI
+    await openPicker();
+    await tap("#dialog-body button:nth-child(2)");
+    assert.deepEqual(await read("[copied, activeCopy]"), [["echo mlk3_rep_123456 | monoid-link room join"], true]);
     assert.deepEqual(await commands("DisconnectLink"), [["old", "L"]]);
     await emit("LinkDisconnected", "old", "L");
+    // Comma join success also disconnects old AI
+    await emit("HydrateLink", { ...myAI, link_id: "L2", may_remove: true });
+    await run('window.commaFail = false');
+    await openPicker();
+    await tap("#dialog-body button:first-child");
+    await read(`new Promise((ok, no) => {
+      let n = 0;
+      const f = () => !document.querySelector("#chat-dialog").open ? ok()
+        : ++n > 150 ? no(Error("comma ok timeout: " + document.querySelector("#chat-dialog")?.textContent))
+        : setTimeout(f, 20);
+      f();
+    })`);
+    assert.deepEqual(await commands("DisconnectLink"), [["old", "L"], ["old", "L2"]]);
+    await emit("LinkDisconnected", "old", "L2");
     assert(await visible("#copy-ai"));
-    assert.deepEqual(await read("copied"), ["instructions"]);
+    assert.deepEqual(await read("copied"), ["echo mlk3_rep_123456 | monoid-link room join"]);
   });
 
   await t.test("an expired invitation still permits leaving when the room allows it", async () => {
@@ -762,4 +824,78 @@ test("folding consecutive AI replies keeps the latest reply, notices and drafts"
   assert.equal(await read("editor.value"), "draft");
   await toggle();
   assert.deepEqual(await rows(), ["1", "2", "3", "4"]);
+});
+
+test("privacy dialog surfaces Comma module failure with retry instead of dropping paragraphs", async t => {
+  const { mount, resume, tap, read, visible } = await chat(t);
+  await mount({ width: 390, assets: { comma: "/missing-comma.mjs" } });
+  await resume();
+  await tap("#history");
+  await tap("#profile");
+  await tap("#account-info");
+  await read(`new Promise((ok, no) => {
+    let n = 0;
+    const step = () => document.querySelector("#privacy-comma [role=alert]") ? ok()
+      : ++n > 120 ? no(Error("missing retry alert")) : requestAnimationFrame(step);
+    step();
+  })`);
+  assert(await visible("#privacy-comma [role=alert]"));
+  assert.equal(await read('document.querySelector("#privacy-comma button").textContent'), "重试");
+});
+
+test("legacy app.monoid.build invitation links are intercepted and not sent as plaintext", async t => {
+  const { mount, resume, run, enter, commands } = await chat(t);
+  await mount({ width: 1280 });
+  await resume();
+  await run('editor.value = "https://app.monoid.build/join#legacytoken123"; editor.dispatchEvent(new Event("input"))');
+  await enter();
+  assert.deepEqual(await commands("SendMessage"), []);
+});
+
+test("desktop expanded sidebar hides duplicate #app-me button and shows it when collapsed", async t => {
+  const { mount, resume, read, tap } = await chat(t);
+  await mount({ width: 1280 });
+  await resume();
+  assert.equal(await read('document.querySelector("#app-me").hidden'), true);
+  await tap("#list-close");
+  assert.equal(await read('document.querySelector("#app-me").hidden'), false);
+  await tap("#history");
+  assert.equal(await read('document.querySelector("#app-me").hidden'), true);
+});
+
+test("bare /join and /privacy flags open the expected dialogs on ready", async t => {
+  const { mount, run, read, visible } = await chat(t);
+  await mount({ home: true, bareJoin: true });
+  await run("chat.ready()");
+  assert(await visible("#chat-dialog"));
+  assert.match(await read('document.querySelector("#dialog-title").textContent'), /链接不完整/);
+  assert(await read('document.querySelector("#chat-dialog").classList.contains("quiet-focus")'));
+
+  await mount({ home: true, openPrivacy: true });
+  await run("chat.ready()");
+  assert(await visible("#chat-dialog"));
+  assert.equal(await read('document.querySelector("#dialog-title").textContent'), "隐私说明");
+});
+
+test("typing on front focuses #ime and saveDraft restores once for same account and room only", async t => {
+  const { mount, run, read, key } = await chat(t);
+  await mount({ home: true });
+  await run("chat.ready(); document.activeElement?.blur()");
+  await key("a", 65);
+  assert.equal(await read("document.activeElement.id"), "ime");
+  await run('editor.value = "tab draft"; editor.dispatchEvent(new Event("input")); chat.saveDraft()');
+  const saved = await read('JSON.parse(sessionStorage.getItem("mlk_td"))');
+  assert.equal(saved.t, "tab draft");
+  assert.equal(saved.u, "guest");
+  // Same account & home target restores once and deletes key
+  await run('editor.value = ""; editor.dispatchEvent(new Event("input"))');
+  await mount({ home: true });
+  await run(`sessionStorage.setItem("mlk_td", ${JSON.stringify(JSON.stringify(saved))}); chat.ready()`);
+  assert.equal(await read("editor.value"), "tab draft");
+  assert.equal(await read('sessionStorage.getItem("mlk_td")'), null);
+  // Different account does NOT restore
+  await mount({ home: true });
+  await run(`sessionStorage.setItem("mlk_td", ${JSON.stringify(JSON.stringify({ u: "other-user", r: "", t: "secret" }))}); chat.ready()`);
+  assert.equal(await read("editor.value"), "");
+  assert.equal(await read('sessionStorage.getItem("mlk_td")'), null);
 });

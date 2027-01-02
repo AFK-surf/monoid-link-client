@@ -67,6 +67,7 @@ test("a preset changes my home, preview and message avatars immediately and surv
   assert.equal(await read(source(mine)), choices[8]);
   assert.equal(await read(source("#app-me")), choices[8]);
   await tap("#dialog-close");
+  if (await visible("#list-close")) await tap("#list-close");
   await tap("#app-me");
   assert.equal(await read(selected), choices[8]);
   await tap("#dialog-close");
@@ -113,6 +114,7 @@ test("all five languages keep twelve named targets in two rows on desktop and ph
     for (const lang of locales) {
       await mount({ width, lang });
       await resume();
+      if (!mobile && await visible("#list-close")) await tap("#list-close");
       await tap("#app-me", null, null, mobile);
       const geometry = await read('Array.from(document.querySelectorAll(".avatar-grid button"), e => { const b = e.getBoundingClientRect(); return [b.x, b.y, b.width, b.height, e.ariaLabel, e.contains(document.elementFromPoint(b.x + b.width/2, b.y + b.height/2))]; })');
       assert.equal(geometry.length, 12);

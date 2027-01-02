@@ -46,7 +46,12 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   }
   if (pendingCall) window.addEventListener("pagehide", () => { pendingCall = null; }, { once: true });
   // Remember how we arrived before /pair replaces its address with /.
+  const openPrivacy = location.pathname === "/privacy";
+  const bareJoin = location.pathname === "/join" && !pendingHash;
   const startOnSite = location.pathname === "/" && !pendingHash && !pendingCall;
+  if (openPrivacy || bareJoin) {
+    try { history.replaceState(null, "", "/"); } catch {}
+  }
   // `/pair#…` is the code another device of mine shows; `/pair` alone, on a computer, is to show one. Neither is a way into
   // a chat, nor in the address any more.
   let pairs = back === null || /(?:^|&)state=cm_/.test(back) ? null : { t: "SignInBack", a: [back] };
@@ -156,7 +161,10 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
     linkTimeout = setTimeout(linkSlow, 15000);
   }
 
-  take.addEventListener("click", () => location.reload());
+  take.addEventListener("click", () => {
+    chat?.saveDraft?.();
+    location.reload();
+  });
   clear.addEventListener("click", () => panel("confirm-clear", shell.clearConfirmTitle, shell.clearConfirmBody));
   cancel.addEventListener("click", () => panel("store-err", shell.storeErrTitle, shell.storeErrBody));
   confirm.addEventListener("click", async e => {
@@ -464,7 +472,7 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   try {
     waiting();
     chat = mountChat({ locale, root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets,
-      loadPair: assets.pairCore ? loadPair : null, joining, site: get("site"), startOnSite, first });
+      loadPair: assets.pairCore ? loadPair : null, joining, site: get("site"), startOnSite, openPrivacy, bareJoin, first });
     performance.mark("composer-mounted");
     session = openSession({
       post, onTaken, onFailure,

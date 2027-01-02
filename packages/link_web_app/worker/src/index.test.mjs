@@ -539,3 +539,14 @@ test("the server is asked for its own paths only, and is told who asks by nobody
   assert.deepEqual((await ask("/api/v1/channels")).asked.server, ["/api/v1/channels"]);
   assert.deepEqual((await ask("/")).asked, { assets: ["/"], server: [] });
 });
+
+test("/privacy serves the front page with security headers", async () => {
+  const front = (await ask("/")).resp.headers;
+  const { resp, asked } = await ask("/privacy");
+  assert.equal(resp.status, 200);
+  assert.equal(await resp.text(), site.get("/")[1]);
+  assert.deepEqual(asked, { assets: ["/"], server: [] });
+  for (const h of ["content-type", "content-security-policy", "referrer-policy", "x-content-type-options"]) {
+    assert.equal(resp.headers.get(h), front.get(h), h);
+  }
+});

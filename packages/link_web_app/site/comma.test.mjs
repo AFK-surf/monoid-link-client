@@ -644,20 +644,101 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
     assert.equal(body.children[0].textContent, "拉入 Comma");
     const creditRes = await creditSheet.start();
     assert.equal(creditRes.error, "insufficient_credits");
-    assert.equal(body.children[0].textContent, "Comma 免费额度已用完。可前往 Comma 补充额度，或改用电脑上的本地 AI。");
+    assert.equal(body.children[0].textContent, "Comma 额度不足。可前往 Comma 补充额度，或改用电脑上的本地 AI。");
     assert.equal(body.children[1].children[0].href, mod.COMMA_HOME_URL);
     assert.equal(body.children[1].children[0].className, "primary");
     assert.equal(body.children[1].children[1].textContent, "改用本地 AI");
 
-    // billing_refused shows generic joinFailed (with Retry), NOT creditsEmpty
+    // billing_refused shows billingRefused with billing link (not generic joinFailed)
     const billingSheet = mod.openCommaSheet(hooks, {
       fetchImpl: async () => jsonResp(402, { error: "billing_refused" }),
     });
     const billingRes = await billingSheet.start();
     assert.equal(billingRes.error, "billing_refused");
-    assert.equal(body.children[0].textContent, "Comma 暂时没能加入这个聊天，请重试或改用本地 AI。");
+    assert.equal(body.children[0].textContent, "Comma 计费校验未通过。请前往 Comma 检查账单或订阅状态，或改用本地 AI。");
+    assert.equal(body.children[1].children[0].textContent, "前往 Comma 检查账单");
+    assert.equal(body.children[1].children[0].href, mod.COMMA_HOME_URL);
+    assert.equal(body.children[1].children[1].textContent, "改用本地 AI");
+
+    // too_many_sessions shows cap message with Retry
+    const tooManySheet = mod.openCommaSheet(hooks, {
+      fetchImpl: async () => jsonResp(429, { error: "too_many_sessions" }),
+    });
+    const tooManyRes = await tooManySheet.start();
+    assert.equal(tooManyRes.error, "too_many_sessions");
+    assert.equal(body.children[0].textContent, "当前 Comma 会话数已达上限。请先关闭其他聊天里的 Comma 后重试，或改用本地 AI。");
     assert.equal(body.children[1].children[0].textContent, "重试");
     assert.equal(body.children[1].children[1].textContent, "改用本地 AI");
+
+    // expired / invite_expired / revoked / room_ended show inviteExpired copy
+    for (const code of ["expired", "invite_expired", "revoked", "room_ended"]) {
+      const expSheet = mod.openCommaSheet(hooks, {
+        fetchImpl: async () => jsonResp(410, { error: code }),
+      });
+      const expRes = await expSheet.start();
+      assert.equal(expRes.error, code);
+      assert.equal(body.children[0].textContent, "这个邀请链接已失效或聊天已结束。请重新打开聊天再试，或改用本地 AI。");
+    }
+
+    // cancelCommaSheet() aborts in-flight join fetch and emits cancelledCheck on AbortError
+    let abortedSignal = false;
+    notice = "";
+    const abortSheet = mod.openCommaSheet(hooks, {
+      fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          abortedSignal = true;
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }),
+    });
+    const abortPromise = abortSheet.start();
+    await new Promise(r => setImmediate(r));
+    mod.cancelCommaSheet();
+    const abortRes = await abortPromise;
+    assert.equal(abortedSignal, true);
+    assert.deepEqual(abortRes, { ok: false, error: "cancelled" });
+    assert.match(notice, /已取消/);
+
+    // If server returned 200 with session_id after cancel, best-effort DELETE cleans it up
+    const deleted = [];
+    const lateSheet = mod.openCommaSheet(hooks, {
+      fetchImpl: async (url, init) => {
+        if (init.method === "DELETE") {
+          deleted.push(url);
+          return jsonResp(200, { ok: true });
+        }
+        mod.cancelCommaSheet();
+        return jsonResp(200, { session_id: "s_late_1", status: "joined" });
+      },
+    });
+    const lateRes = await lateSheet.start();
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(lateRes, { ok: false, error: "cancelled" });
+    assert.equal(deleted.length, 1);
+    assert.match(deleted[0], /\/v1\/comma\/monoid-link\/sessions\/s_late_1$/);
+
+    // replacing mode: error does NOT call onReplaced; success calls onReplaced(replaceLinkId)
+    let replacedIds = [];
+    const replaceHooks = {
+      ...hooks,
+      replacing: true,
+      replaceLinkId: "old_lnk_1",
+      onReplaced: (id) => replacedIds.push(id),
+    };
+    const repFail = mod.openCommaSheet(replaceHooks, {
+      fetchImpl: async () => jsonResp(500, { error: "server_error" }),
+    });
+    const repFailRes = await repFail.start();
+    assert.equal(repFailRes.ok, false);
+    assert.deepEqual(replacedIds, []);
+    const repOk = mod.openCommaSheet(replaceHooks, {
+      fetchImpl: async () => jsonResp(200, { session_id: "s_rep", status: "joined" }),
+    });
+    const repOkRes = await repOk.start();
+    assert.equal(repOkRes.ok, true);
+    assert.deepEqual(replacedIds, ["old_lnk_1"]);
 
     // status === "pending_admit" shows waiting copy instead of joined copy
     notice = "";

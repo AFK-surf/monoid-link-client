@@ -14,7 +14,7 @@ export function siteWords(lang) {
     lead: tr(
       "发个链接就能开始，端到端加密，不用注册。", "傳個連結就能開始，端對端加密，不用註冊。",
       "Share a link to start. End-to-end encrypted. No sign-up.",
-      "リンクを送るだけ。エンドツーエンド暗号化で登録不要。", "링크로 시작하세요. 종단 간 암호화로 가입 없이 대화해요.",
+      "リンクを送るだけ。\u200bエンドツーエンド暗号化で\u200b登録不要。", "링크로 시작하세요. 종단 간 암호화로 가입 없이 대화해요.",
     ),
     openInBrowser: tr("在浏览器打开这个网址", "在瀏覽器開啟這個網址", "Open this address in your browser", "この URL\u00a0をブラウザで開いてください", "이 주소를 브라우저에서 열어 주세요"),
     addressCopied: tr("网址已复制", "網址已複製", "Address copied", "URL をコピーしました", "주소를 복사했어요"),
