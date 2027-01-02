@@ -1,4 +1,4 @@
-import { batch, effect, signal } from "@preact/signals-core";
+import { batch, effect, signal } from "./ui-runtime.mjs";
 import { avatar as makeAvatar, avatarFor } from "./avatar.mjs";
 import { mountJumpButton, renderWindow, unmountHost } from "./messages-view.jsx";
 
@@ -311,16 +311,6 @@ function keyOf(m) {
   return request != null ? "pending:" + request : m.seq + ":" + (m.row ?? "0");
 }
 
-// Shorten a long name without losing the AI suffix, in the member list and the chat.
-export function showAgentName(node, name, link) {
-  if (node.textContent === name) return;
-  node.className = "agent-name";
-  if (!link.owner_is_me && link.owner && name.startsWith(link.owner)) {
-    node.replaceChildren(el("span", "", link.owner), name.slice(link.owner.length));
-  } else node.textContent = name;
-  node.title = name;
-}
-
 function unchanged(node, row, style) {
   if (!node || node.styleKey !== style || node.time !== row.time) return false;
   const a = node.message,
@@ -383,31 +373,8 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
 
     function drawItem(row, oldNode, first, lastRow, onMountRow) {
       const { key, message: m } = row;
-      if (m.working) {
-        return {
-          row,
-          first,
-          last: lastRow,
-          continued: row.continued,
-          isNew: false,
-          waiting: false,
-          ended: false,
-          author: m.author,
-          roomId: id,
-          getRoomId,
-          peerAvatarIdx: state.peerAvatar ?? avatarFor(id),
-          lang,
-          words: w,
-          send,
-          copy,
-          makeAvatar: avatar,
-          myAvatar,
-          styleKey: "working",
-          refit: false,
-          onMountRow,
-        };
-      }
-      const pending = m.req_id != null;
+      const working = !!m.working;
+      const pending = !working && m.req_id != null;
       // The waiting hint belongs only under the last outgoing message.
       const waiting =
         pending &&
@@ -415,8 +382,8 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
         m.state.t === "WaitsForPeer" &&
         (state.hasAgents || m.req_id !== state.unsent.at(-1)?.req_id);
       const inFlight = pending && !state.ended && sending(m);
-      const styleKey = pending && !inFlight ? (waiting ? "waiting" : state.ended) : "";
-      const isSame = unchanged(oldNode, row, styleKey);
+      const styleKey = working ? "working" : pending && !inFlight ? (waiting ? "waiting" : state.ended) : "";
+      const isSame = !working && unchanged(oldNode, row, styleKey);
       const author = m.author || (m.mine || pending ? state.me : state.peer);
       const clearedNew = isSame && m.receipt && !oldNode.message.receipt;
       if (clearedNew) {
@@ -428,9 +395,9 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
         first,
         last: lastRow,
         continued: row.continued,
-        isNew: isSame ? !clearedNew && oldNode.classList.contains("msg-new") : arrivals.has(key),
+        isNew: working ? false : isSame ? !clearedNew && oldNode.classList.contains("msg-new") : arrivals.has(key),
         waiting,
-        ended: state.ended,
+        ended: !working && state.ended,
         author,
         roomId: id,
         getRoomId,
@@ -442,7 +409,7 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
         makeAvatar: avatar,
         myAvatar,
         styleKey,
-        refit: !isSame,
+        refit: !working && !isSame,
         onMountRow,
       };
     }

@@ -120,7 +120,12 @@ async function start(t, { fail = [], status = 503, hold, expected = reply, navig
     }
     if (/^\/[a-z-]+\.(mjs|css)$/.test(path)) {
       res.setHeader("Content-Type", path.endsWith("css") ? "text/css" : "text/javascript");
-      const content = await source(path.slice(1));
+      const content = await source(path.slice(1)).catch(() => null);
+      if (content === null && path.endsWith(".mjs")) {
+        const jsx = await readJsx(path.slice(1, -4) + ".jsx").catch(() => null);
+        if (jsx !== null) return res.end(jsx);
+      }
+      if (content === null) return res.writeHead(404).end();
       return res.end(path.endsWith("mjs") ? rewriteImports(content) : content);
     }
     res.writeHead(404).end();

@@ -88,7 +88,7 @@ const UI_FILES = [
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
 // Served under their own names. An `install.*` puts the command line of `cli.json` on a computer: it must name the same one.
 // `assetlinks.json` says which app may open the links of the site: Android asks for it at `/.well-known/assetlinks.json`.
-const SITE_FILES = ["_headers", "assetlinks.json", "install.ps1", "install.sh"];
+const SITE_FILES = ["_headers", "assetlinks.json", "install.ps1", "install.sh", "licenses.txt"];
 // Where signing in for the app ends, for a phone that does not open the app there by itself. Served at its own name.
 const SIGNED_IN = "app/signed-in";
 // The page that gives out the app, and what only it loads.
@@ -421,10 +421,10 @@ try {
   }
   bundle("boot.css", "boot.css");
   bundle("pair.css", "pair.css");
-  bundle("devices.mjs", "devices.mjs", "es");
+  bundle("devices.jsx", "devices.mjs", "es");
   bundle("devices.css", "devices.css");
   bundle("comma.mjs", "comma.mjs", "es");
-  bundle("sheets.mjs", "sheets.mjs", "es");
+  bundle("sheets.jsx", "sheets.mjs", "es");
   bundle("meeting.mjs", "meeting.mjs", "es");
   bundle("meeting.css", "meeting.css");
   const early = {}, headlines = {};
@@ -477,7 +477,7 @@ try {
     const { htmlLang, reload, loadErrTitle, signedIn, notSignedIn, openApp, ...startup } = shell;
     const labels = { lang, shell: startup, chat: laterChat, site: laterSite };
     fs.writeFileSync(path.join(stageDir, "boot-" + lang + ".mjs"), "export default " + JSON.stringify(labels) + ";\n");
-    bundle("pair.mjs", `pair-${lang}.mjs`, "es", {
+    bundle("pair.jsx", `pair-${lang}.mjs`, "es", {
       __LINK_LANG__: lang, __LINK_PAIR__: pairWords(lang),
     });
   }
@@ -494,6 +494,7 @@ try {
     bundle("download.css", "download.css");
   }
 
+  const lazyUiBundles = new Set(["sheets.mjs", "devices.mjs", ...locales.map(lang => `pair-${lang}.mjs`)]);
   async function runBundle({ source, name, format, defines }) {
     process.env.NODE_ENV = "production";
     const input = path.join(here, "site", source);
@@ -507,6 +508,9 @@ try {
       mode: "production",
       logLevel: "warn",
       publicDir: false,
+      resolve: lazyUiBundles.has(name)
+        ? { alias: [{ find: /^\.\/ui-runtime\.mjs$/, replacement: path.join(here, "site/ui-bridge.mjs") }] }
+        : undefined,
       oxc: {
         jsx: { runtime: "classic", pragma: "h", pragmaFrag: "Fragment", development: false },
       },
@@ -596,7 +600,7 @@ try {
   }
 
   for (const name of SITE_FILES) {
-    fs.copyFileSync(path.join(here, "web", name), path.join(outDir, name));
+    fs.copyFileSync(path.join(here, name === "licenses.txt" ? "site" : "web", name), path.join(outDir, name));
   }
   // The Worker forwards these headers from the file it serves, including
   // the compressed copy. Give the tiny script a head start on the CSS.
