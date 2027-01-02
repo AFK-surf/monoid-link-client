@@ -895,3 +895,108 @@ test("switching rooms while sheets.mjs is loading cancels the stale menu click",
   await read('new Promise(r => setTimeout(r, 100))');
   assert.equal(await read("sheet.open"), false, "stale menu click must be canceled after switching rooms");
 });
+
+test("incoming call during joining when sheets.mjs fails shows #ring retry after invitation ends", async t => {
+  const { open, read, tap, frame, cdp, events } = await uiBrowser(t);
+  await open(1280);
+  await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/sheets.mjs*" }] });
+  let failed = false;
+  events.on("Fetch.requestPaused", async ({ requestId, request }) => {
+    if (!failed && !request.url.includes("?retry=")) {
+      failed = true;
+      await cdp("Fetch.failRequest", { requestId, errorReason: "Failed" });
+    } else {
+      await cdp("Fetch.continueRequest", { requestId });
+    }
+  });
+  await read(`(${chatPage})(false)`);
+  await read('say("SignIn", "In", "", false); say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await frame();
+  await read('chat.opening(); say("LinkOpened", { channel_id: "b", name: "Maya", task: "", ai: false })');
+  await frame();
+  await read('say("Pair", "Rung", "123 456", true)');
+  await read('new Promise(r => setTimeout(r, 80))');
+  assert.equal(await read('document.querySelector("#ring")'), null, "#ring waits while joining dialog is open");
+  await tap("#dialog-close");
+  await waitFor(read, "#ring button");
+  assert(failed);
+  await tap("#ring button");
+  await waitFor(read, "#ring .pair-answers button:enabled");
+  assert.equal(await read('document.querySelector("#ring #pair-check strong").textContent'), "123 456");
+});
+
+test("pairPanel retries cleanly after sheets.mjs load failure", async t => {
+  const { open, read, tap, frame, cdp, events } = await uiBrowser(t);
+  await open(1280);
+  await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/sheets.mjs*" }] });
+  let failed = false;
+  events.on("Fetch.requestPaused", async ({ requestId, request }) => {
+    if (!failed && !request.url.includes("?retry=")) {
+      failed = true;
+      await cdp("Fetch.failRequest", { requestId, errorReason: "Failed" });
+    } else {
+      await cdp("Fetch.continueRequest", { requestId });
+    }
+  });
+  await read(`(${chatPage})(false)`);
+  await read('say("SignIn", "In", "", false); say("Pair", "Off"); chat.ready()');
+  await frame();
+  await read('say("Pair", "Ask", "003 456", true)');
+  await waitFor(read, "#chat-dialog[open] #dialog-body button.primary");
+  assert(failed);
+  assert.equal(await read('document.querySelector("#dialog-title").textContent'), chatWords("zh").bad);
+  await tap("#dialog-body button.primary");
+  await waitFor(read, "#chat-dialog .pair-answers button:enabled");
+  assert.equal(await read('document.querySelector("#pair-check strong").textContent'), "003 456");
+});
+
+test("lock or clear while sheets.mjs is loading cancels the stale dialog", async t => {
+  for (const action of ["lock", "clear"]) {
+    const { open, read, tap, frame, cdp, events } = await uiBrowser(t);
+    await open(1280);
+    await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/sheets.mjs*" }] });
+    let release;
+    const paused = new Promise(resolve => { release = resolve; });
+    events.on("Fetch.requestPaused", async ({ requestId }) => {
+      await paused;
+      await cdp("Fetch.continueRequest", { requestId });
+    });
+    await read(`(${chatPage})(false)`);
+    await read('say("SignIn", "In", "", false); say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+    await frame();
+    await tap("#rooms button");
+    await read('document.getElementById("more").click()');
+    if (action === "lock") await read("chat.lock()");
+    else await read('say("LocalChatsCleared")');
+    release();
+    await frame();
+    await read('new Promise(r => setTimeout(r, 100))');
+    assert.equal(await read("sheet.open"), false, `stale menu must not open after ${action}`);
+  }
+});
+
+test("startSignIn with open account dialog and unsent draft shows #sign-draft inline when sheets.mjs fails", async t => {
+  const { open, read, tap, type, frame, cdp, events } = await uiBrowser(t);
+  await open(1280);
+  await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/sheets.mjs*" }] });
+  events.on("Fetch.requestPaused", async ({ requestId }) => {
+    await cdp("Fetch.failRequest", { requestId, errorReason: "Failed" });
+  });
+  await read(`(${chatPage})(false)`);
+  await read('say("SignIn", "Out", "", false); say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await frame();
+  await tap("#rooms button");
+  await tap("#ime");
+  await type("unsent draft");
+  await tap("#profile");
+  await waitFor(read, "#dialog-body #sign-in");
+  await tap("#dialog-body #sign-in");
+  await waitFor(read, "#chat-dialog #sign-draft");
+  assert.equal(await read('document.querySelector("#chat-dialog #sign-draft").getAttribute("role")'), "alert");
+  const w = chatWords("zh");
+  assert.equal(
+    await read('document.querySelector("#chat-dialog #sign-draft").textContent'),
+    w.hasDraftIn.replace("{}", w.newChat) + w.signDraft + " " + w.goSee,
+  );
+  assert.equal(await read('document.querySelector("#chat-dialog #sign-draft-go")?.textContent'), w.goSee);
+});

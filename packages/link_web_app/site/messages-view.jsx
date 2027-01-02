@@ -1,11 +1,10 @@
 // Invar arrow (MIT, © 2026 AFK-surf contributors).
 // Uses Preact and @preact/signals-core (MIT).
-import { Component, Fragment, createRef, h, render } from "preact";
-import { avatarFor } from "./avatar.mjs";
+import { Component, Fragment, createRef, h, render } from "./ui-runtime.mjs";
+import { ROBOT_D, avatarFor } from "./avatar.mjs";
 import { alignment, bare, bareAddress, cells, rich, tableRule, webLink } from "./markdown.mjs";
 import { meetingEventText } from "./rooms.mjs";
 
-const ROBOT_D = "M12 7V3m-1 0h2M7 7h10q4 0 4 4v6q0 4-4 4H7q-4 0-4-4v-6q0-4 4-4ZM9 13v2m6-2v2M1 13v2m22-2v2";
 const JUMP_D = "M12 4.3v15.4m-5.9-6 5.9 6 5.9-6";
 
 export function Glyph({ d }) {
@@ -212,45 +211,29 @@ function isEvent(m) {
   return m.speaker_role === "SystemNote" || (m.row != null && m.row !== "0") || (m.note && m.note.t !== "Said");
 }
 
-class HumanLine extends Component {
-  constructor(props) {
-    super(props);
-    this.lineRef = createRef();
-    this.face = null;
-  }
-  syncFace() {
-    const line = this.lineRef.current;
+const humanFaces = new WeakMap();
+
+function HumanLine({ mine, peerAvatarIdx, roomId, makeAvatar, myAvatar, body }) {
+  const idx = mine ? "me" : `peer:${peerAvatarIdx ?? avatarFor(roomId)}`;
+  const setFace = (line) => {
+    const prev = humanFaces.get(line);
     if (!line) return;
-    const { mine, peerAvatarIdx, roomId, makeAvatar, myAvatar } = this.props;
-    const idx = mine ? "me" : `peer:${peerAvatarIdx ?? avatarFor(roomId)}`;
-    if (this.face?.dataset.faceKey === idx) return;
-    this.face?.remove();
+    if (prev?.dataset.faceKey === idx) return;
+    prev?.remove();
     const face =
       mine && myAvatar ? myAvatar() : makeAvatar(mine ? avatarFor("guest") : (peerAvatarIdx ?? avatarFor(roomId)));
     if (!mine) face.classList.add("peer-face");
     face.dataset.faceKey = idx;
     line.prepend(face);
-    this.face = face;
-  }
-  componentDidMount() {
-    this.syncFace();
-  }
-  componentDidUpdate() {
-    this.syncFace();
-  }
-  componentWillUnmount() {
-    this.face?.remove();
-    this.face = null;
-  }
-  render({ body }) {
-    return (
-      <div class="msg-line" ref={this.lineRef}>
-        <span class="msg-bubble">
-          <span class="msg-words">{renderInline(body, false)}</span>
-        </span>
-      </div>
-    );
-  }
+    humanFaces.set(line, face);
+  };
+  return (
+    <div class="msg-line" ref={setFace}>
+      <span class="msg-bubble">
+        <span class="msg-words">{renderInline(body, false)}</span>
+      </span>
+    </div>
+  );
 }
 
 function Delivery({ m, ended, waiting, getRoomId, words, send, copy }) {

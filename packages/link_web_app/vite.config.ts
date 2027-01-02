@@ -41,7 +41,18 @@ export default defineConfig({
         },
       },
       {
-        files: ["vite.config.ts", "site/layout.mjs", "site/messages-view.jsx", "site/messages.mjs", "site/sheets.mjs"],
+        files: [
+          "vite.config.ts",
+          "site/layout.mjs",
+          "site/messages-view.jsx",
+          "site/messages.mjs",
+          "site/ui-runtime.mjs",
+          "site/ui-bridge.mjs",
+          "site/rooms-view.jsx",
+          "site/sheets.jsx",
+          "site/devices.jsx",
+          "site/pair.jsx",
+        ],
         rules: {
           "no-unused-vars": "error",
           "no-redeclare": "error",

@@ -1,4 +1,5 @@
 import { saveAvatar } from "./avatar.mjs";
+import { installUiRuntime } from "./ui-runtime.mjs";
 import { clearLayoutHint } from "./layout.mjs";
 import { clipboard } from "./clipboard.mjs";
 import { trackClicks } from "./confirmation.mjs";
@@ -7,6 +8,8 @@ import { mountChat } from "./chat.mjs";
 import { openSession } from "./session.mjs";
 import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
+
+installUiRuntime();
 
 // Validated `#call=` / `#call-room=` parser matching `meeting.mjs` (zero static import).
 function parseCallHash(raw) {

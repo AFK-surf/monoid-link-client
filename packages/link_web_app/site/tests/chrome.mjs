@@ -316,10 +316,17 @@ async function page(t, serve, ui) {
       res.end(content);
     } else if (/^\/[a-z\d-]+\.(css|mjs)$/.test(url)) {
       res.setHeader("Content-Type", url.endsWith("css") ? "text/css" : "text/javascript");
-      const content = await source(url.slice(1)).catch(() => null);
-      if (content === null) return res.writeHead(404).end();
-      if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
-      res.end(url.endsWith("mjs") ? rewriteImports(content) : content);
+      let content = await source(url.slice(1)).catch(() => null);
+      if (content === null && url.endsWith(".mjs")) {
+        content = await readJsx(url.slice(1, -4) + ".jsx").catch(() => null);
+        if (content === null) return res.writeHead(404).end();
+        if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
+        res.end(content);
+      } else {
+        if (content === null) return res.writeHead(404).end();
+        if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
+        res.end(url.endsWith("mjs") ? rewriteImports(content) : content);
+      }
     } else {
       res.writeHead(404).end();
     }

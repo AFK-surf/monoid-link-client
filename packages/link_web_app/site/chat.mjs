@@ -1,12 +1,16 @@
 import { avatar as makeAvatar, avatarCount, avatarFor, chosenAvatar, icon, robot, saveAvatar } from "./avatar.mjs";
+import { installUiRuntime, render } from "./ui-runtime.mjs";
 import { clearLayoutHint, readLayoutHint, writeLayoutHint } from "./layout.mjs";
-import { mountMessages, sending, showAgentName, speechBubble } from "./messages.mjs";
+import { mountMessages, sending, speechBubble } from "./messages.mjs";
+import { mountRooms, renderRemoved } from "./rooms-view.jsx";
 import { mountSite } from "./site.mjs";
 import { siteWords } from "./site-words.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { releaseReturningControls, siteControls } from "./first.mjs";
 import { nearTap } from "./confirmation.mjs";
 import { agentName, canFold, ended, listText, named, peerName, placeMessage, putLink, putMessage, room, roomAIs, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
+
+installUiRuntime();
 
 function element(tag, text, cls) {
   const node = document.createElement(tag);
@@ -72,9 +76,11 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
   const sizesItself = CSS.supports("field-sizing", "content");
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
+  const dialogTitle = byId("dialog-title"), dialogClose = byId("dialog-close");
+  const historyBtn = byId("history"), chatNote = byId("chat-note"), noticeArea = byId("notice");
   const clicks = trackClicks(dialog);
   const bar = trackClicks(byId("chat-bar"));
-  trackClicks(byId("notice"));
+  trackClicks(noticeArea);
   const rows = byId("rooms");
   const pane = byId("messages"), title = byId("chat-title"), interruption = byId("interruption");
   const conversation = byId("conversation"), blankTitle = byId("blank-title"), blankStatus = byId("blank-status");
@@ -88,7 +94,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   stepLink.firstElementChild.append(chain());
   const buttons = [homeAI, homeInvite, ai, invite];
   const badge = activityDot();
-  byId("history").append(badge);
+  historyBtn.append(badge);
   for (const mark of document.querySelectorAll(".brand")) label(mark, "monoid.link");
   const avatar = index => makeAvatar(index, assets["avatar" + index]);
   const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w, setup, avatar, myAvatar });
@@ -96,6 +102,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     mode: "starting", rooms: new Map(), drafts: new Map(), fresh: room(), hasRooms: false, joining, preview: 0,
     seq: 0, name: "", readyRoom: "", up: "", doubts: new Set(), activity: new Set(), composing: false, receipt: false,
   };
+  let removedEl = null;
+  const roomsView = mountRooms({ root: rows, w, makeAvatar: avatar, onSelect: select, onDelete: askDelete });
   state.current = state.fresh;
   const initialHint = readLayoutHint();
   let sidebarCollapsed = !!initialHint?.collapsed;
@@ -148,7 +156,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   composer.setAttribute("aria-label", w.message);
   label(submit, w.send);
   label(byId("more"), w.more);
-  label(byId("dialog-close"), w.close);
+  label(dialogClose, w.close);
   label(byId("list-close"), w.close);
 
   function activityDot() {
@@ -164,13 +172,23 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     return state.rooms.get(id);
   }
 
+  function hideRemoved() {
+    removedEl = renderRemoved(null, w, removedEl);
+  }
+
+  function showRemoved(parent) {
+    removedEl = renderRemoved(state.removed, w, removedEl);
+    if (removedEl && parent && removedEl.parentNode !== parent) parent.append(removedEl, setup);
+  }
+
   // Reading the notice or typing a draft does not acknowledge removal.
   // Keep the first action in the same gesture, including a clipboard write.
   function startAnew() {
     if (!state.removed) return true;
     if (send({ t: "StartAnew", a: [] }) === false) return false;
-    state.removed.remove();
+    hideRemoved();
     state.removed = null;
+    roomsView.update(state.roomItems || [], null);
     schedule();
     return true;
   }
@@ -184,11 +202,10 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   function tell(text, receipt = false, arrival = null) {
-    const note = byId("chat-note");
     state.arrival = arrival;
-    setText(note, text);
+    setText(chatNote, text);
     // Link receipts appear inside the action that made the copy.
-    note.hidden = !text || receipt;
+    chatNote.hidden = !text || receipt;
     if (receipt !== state.receipt) {
       state.receipt = receipt;
       schedule();
@@ -490,7 +507,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   const meetingAuthoritative = new Set();
   const meetingEventBuffer = new Map();
   const MEETING_BUFFER_LIMIT = 200;
-  const callLabels = [w.startCall, w.joinCall];
   const localUrl = name => new URL(name, import.meta.url).href;
   const loadComma = () => (commaMod ? Promise.resolve(commaMod) : import(/* @vite-ignore */ (assets.comma || localUrl("comma.mjs"))).then(m => (commaMod = m)));
   const loadMeeting = () => (meetingMod ? Promise.resolve(meetingMod) : import(/* @vite-ignore */ (assets.meeting || localUrl("meeting.mjs"))).then(m => (meetingMod = m)));
@@ -513,8 +529,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       meetingLoadErrKeyOff = err.off;
     }, { detached: true, handlesMissing: true, onFail: () => { if (seq === meetingErrSeq) tell(w.bad); } });
   }
-
-  const makeCallSvg = () => icon("M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14v-4ZM5 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z");
 
   let callBtn = null;
   function syncCallBtnBusy() {
@@ -577,12 +591,12 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const active = !!(r?.id && meetingRooms.get(r.id));
     callBtn.classList.toggle("is-active", active);
     callBtn.classList.toggle("tool", !active);
-    callBtn.replaceChildren(makeCallSvg());
+    callBtn.replaceChildren(icon("M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14v-4ZM5 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"));
     if (active) {
-      callBtn.append(element("span", callLabels[1]));
-      label(callBtn, callLabels[1]);
+      callBtn.append(element("span", w.joinCall));
+      label(callBtn, w.joinCall);
     } else {
-      label(callBtn, callLabels[0]);
+      label(callBtn, w.startCall);
     }
     syncCallBtnBusy();
   }
@@ -1092,7 +1106,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const start = !r.unsent.length && !r.lastVisible;
     const removed = state.removed && r === state.fresh && start && !list.open;
     interruption.hidden = !removed && !(state.enter && state.from.task && start);
-    if (removed && state.removed.parentNode !== interruption) interruption.append(state.removed, setup);
+    if (removed) showRemoved(interruption);
+    else hideRemoved();
     const meetingCoversBlank = meetingInCall && !meetingCollapsed && (!meetingActiveRoomId || meetingActiveRoomId === r.id);
     blank = state.mode === "ready" && !front && !root.classList.contains("reserve") && !state.touched &&
       (state.hasRooms || startOnSite) && !state.enter && !state.joining && !state.pair &&
@@ -1102,26 +1117,16 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     pane.hidden = !interruption.hidden || front || blank;
   }
 
-  function memberName(ai) {
-    if (!ai) return w.gone;
-    if (!ai.product) return ai.short;
-    if (!ai.same) return ai.label + named(w.aiProduct, ai.product);
-    // Keep the product with its number, without two pairs of parentheses.
-    return ai.owner_is_me ? named(w.myProduct, ai.short) : ai.label + " · " + ai.short;
-  }
-
   // Keep the action and the number in view, even for an unbroken product name.
-  function showAIAction(node, ai, call) {
+  function showAIAction(node, ai) {
     if (!ai.same) {
       node.removeAttribute("aria-label");
-      node.textContent = call ? w.recall : named(w.removeNamed, ai.label);
+      node.textContent = w.recall;
       return;
     }
-    const words = call ? w.recallNamed : w.removeNamed;
-    const name = call ? ai.short : memberName(ai);
-    const text = named(words, name);
-    const start = text.indexOf(name, words.indexOf("{}"));
-    const end = start + name.length - ai.suffix.length;
+    const text = named(w.recallNamed, ai.short);
+    const start = text.indexOf(ai.short, w.recallNamed.indexOf("{}"));
+    const end = start + ai.short.length - ai.suffix.length;
     const line = element("span", "", "ai-action");
     line.append(text.slice(0, start), element("span", text.slice(start, end)), text.slice(end));
     node.replaceChildren(line);
@@ -1181,8 +1186,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     page?.show(front, showChats(), canPair(), !!state.signedIn);
     signEntry();
     const history = state.enter ? r.history : (state.mode === "ready" || isReturning()) && !front;
-    byId("history").hidden = !history || (!!state.removed && !state.hasRooms) || (list.open && !modalList());
-    label(byId("history"), mobile.matches ? w.back : w.history);
+    historyBtn.hidden = !history || (!!state.removed && !state.hasRooms) || (list.open && !modalList());
+    label(historyBtn, mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
     byId("more").hidden = !history || !!state.enter;
     byId("app-me").hidden = !history || !!state.enter || (list.open && !modalList());
@@ -1205,7 +1210,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     byId("compose").hidden = !open;
     composer.placeholder = front || blank || root.classList.contains("reserve")
       ? (mobile.matches ? w.firstLine : w.draft) : w.message + "…";
-    if (front) byId("notice").hidden = true;
+    if (front) noticeArea.hidden = true;
     else if (!state.enter) showNotice(r, mine);
     input();
     if (pane.hidden) messages.hide();
@@ -1264,21 +1269,17 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       }
       blankStatus.classList.add("joined");
       blankStatus.hidden = false;
-    } else if (blank && (coming || clip?.ai || error || wait || r.words?.copied || r.words?.before)) {
-      delete blankStatus.dataset.joined;
-      blankStatus.classList.remove("joined");
-      setText(blankStatus, aiStatus);
-      blankStatus.hidden = false;
     } else {
+      const show = blank && (coming || clip?.ai || error || wait || r.words?.copied || r.words?.before);
       delete blankStatus.dataset.joined;
       blankStatus.classList.remove("joined");
-      setText(blankStatus, "");
-      blankStatus.hidden = true;
+      setText(blankStatus, show ? aiStatus : "");
+      blankStatus.hidden = !show;
     }
   }
 
   function showNotice(r, mine) {
-    const area = byId("notice");
+    const area = noticeArea;
     const reconnecting = r.id && !beingMade(r) && disconnected();
     const away = mine.length && !reconnecting && mine.every(l => r.aiNow.get(l.link_id) === "Away") && mine[0];
     const warning = r.doubt?.peer || state.doubts.has(r.channel?.peer_user_id)
@@ -1296,7 +1297,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       else if (r.undone) area.append(button(w.retry, () => command("GoOn", r.id)));
       else if (call) {
         const action = button("", () => recall(r, call.link_id));
-        showAIAction(action, call, true);
+        showAIAction(action, call);
         area.append(action);
       }
     }
@@ -1320,7 +1321,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function depth() {
     // A phone can turn wider than the chat layout breakpoint while transferring.
     if (!mobile.matches) return Number(state.pair?.t === "Moving" || !!state.devicePage);
-    const inRoom = !list.open && !state.enter?.fromList && !byId("history").hidden;
+    const inRoom = !list.open && !state.enter?.fromList && !historyBtn.hidden;
     return Number(inRoom) + Number(!!state.enter || dialog.open);
   }
 
@@ -1347,13 +1348,14 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     else if (mobile.matches && !state.clearing && state.pair?.t !== "Moving") {
       if (dialog.open && layer === 1 && byId("menu-back")) byId("menu-back").click();
       else if (dialog.open || state.enter) closePanel(true);
-      if (layer === 0 && !byId("history").hidden) backFromRoom();
+      if (layer === 0 && !historyBtn.hidden) backFromRoom();
       else if (layer === 1 && list.open) list.close();
     }
     draw();
   });
 
   function showList() {
+    sheetsReqSeq++;
     if (state.enter) dismiss();
     cancelCopy();
     if (!mobile.matches) {
@@ -1377,43 +1379,30 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     // A phone can capture a touch without setting :active. Keep the
     // order still through the click, even when another chat gets a reply.
     if (rows.matches(":active") || rowClick || press?.holdsRow?.()) return;
-    if (state.removed && rows.firstChild !== state.removed) rows.prepend(state.removed);
     const all = [...state.rooms.values()].filter(r => r.channel);
     const when = r => Number(r.unsent.at(-1)?.at_ms || r.lastVisible?.sent_at_ms || 0) || Infinity;
     all.sort((a, b) => Number(ended(a)) - Number(ended(b)) || when(b) - when(a));
-    for (const [i, r] of all.entries()) {
-      if (!r.item) {
-        r.item = element("div", "", "room-item");
-        r.row = button("", () => select(r), "room-row");
-        r.row.append(element("span", "", "room-avatar"), element("span"), activityDot(), element("small"));
-        const del = button("", () => askDelete(r), "room-del");
-        del.append(menuIcon("M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"));
-        label(del, w.deleteChat);
-        r.item.append(r.row, del);
-      }
+    const items = all.map(r => {
       const name = roomName(r, w);
       const last = r.unsent.at(-1)?.shown_body || listText(r.lastVisible, w);
       const link = early(r) ? w.linkWaits : "";
       const hint = ended(r) ? r.channel.over.text || w.ended : link || (last !== name ? last : "");
-      r.row.toggleAttribute("aria-current", state.current === r);
-      r.row.setAttribute("aria-label", name);
-      const slot = r.row.firstElementChild;
-      const face = peerAvatar(r);
-      if (slot.index !== face) {
-        slot.index = face;
-        slot.replaceChildren(avatar(face));
-      }
-      slot.classList.toggle("present", online(r));
-      setText(r.row.children[1], name);
-      r.row.children[2].hidden = !state.activity.has(r.id);
-      if (link || online(r)) r.row.setAttribute("aria-description", link || w.online);
-      else r.row.removeAttribute("aria-description");
       const caption = hint || (waiting(r) ? w.waitPeer : r.task || peerName(r, w));
-      const preview = caption === name ? "" : caption;
-      setText(r.row.lastElementChild, preview);
-      const at = rows.children[state.removed ? i + 1 : i];
-      if (at !== r.item) rows.insertBefore(r.item, at || null);
-    }
+      const isOnline = online(r);
+      return {
+        id: r.id,
+        room: r,
+        name,
+        face: peerAvatar(r),
+        present: isOnline,
+        active: state.activity.has(r.id),
+        current: state.current === r,
+        desc: link || (isOnline ? w.online : ""),
+        preview: caption === name ? "" : caption,
+      };
+    });
+    state.roomItems = items;
+    roomsView.update(items, state.removed);
   }
 
   let sheetsMod = null, sheetsLoad = null, sheetsReqSeq = 0;
@@ -1428,9 +1417,9 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.updateOptions = null;
     byId("menu-back")?.remove();
     dialog.className = "";
-    const heading = byId("dialog-title");
-    heading.removeAttribute("aria-label");
-    heading.textContent = title;
+    dialogTitle.removeAttribute("aria-label");
+    dialogTitle.textContent = title;
+    render(null, body);
     body.replaceChildren(...children);
     if (dialog.open) clicks.shown();
     else {
@@ -1444,7 +1433,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function badLink() {
     const [title, help] = state.linkError.split(/\n(.*)/s);
     panel(title, element("p", help || w.retryLink));
-    quietFocus(byId("dialog-close"));
+    quietFocus(dialogClose);
   }
 
   function closePanel(cancel = false) {
@@ -1459,7 +1448,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.pair = null;
     state.pairEntry = null;
     dialog.removeAttribute("closedby");
-    byId("dialog-close").disabled = false;
+    dialogClose.disabled = false;
     if (state.enter) {
       if (state.enter.before) {
         state.enter.selected = false;
@@ -1485,13 +1474,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const selection = dialog.open && composer.value &&
       [composer.selectionStart, composer.selectionEnd, composer.selectionDirection];
     dialog.close();
-    const heading = byId("dialog-title");
-    if (heading.autofocus) {
-      heading.autofocus = false;
+    if (dialogTitle.autofocus) {
+      dialogTitle.autofocus = false;
     }
-    heading.removeAttribute("tabindex");
+    dialogTitle.removeAttribute("tabindex");
     if (selection && document.activeElement === composer) composer.setSelectionRange(...selection);
     byId("menu-back")?.remove();
+    render(null, body);
     body.replaceChildren();
     if (stop && installed && pair?.t !== "NeedSignIn") command("PairStop");
     if (cancel && pair?.t === "Rung") incoming(pair);
@@ -1730,13 +1719,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     // On a fresh redirect there was no press in this document. Announce
     // the status first, then let Tab reach Close normally.
     if (cmd.t === "SignInBack") {
-      const heading = byId("dialog-title");
-      heading.tabIndex = -1;
-      heading.autofocus = true;
+      dialogTitle.tabIndex = -1;
+      dialogTitle.autofocus = true;
     }
     panel(login ? w.signingIn : w.preparing);
     try {
       loadSheet("pair").catch(() => {});
+      loadSheet("sheets", false).catch(() => {});
       if (cmd.t === "PairShow") {
         if (encoder.failed) encoder.forget();
         encoder.load();
@@ -1804,8 +1793,9 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function offerRefresh(now) {
     const current = () => state.pair === now || state.devicePage === now;
     if (!current()) return;
+    render(null, body);
     dialog.className = "";
-    setText(byId("dialog-title"), state.devicePage ? w.devicesUpdate : w.pairUpdate);
+    setText(dialogTitle, state.devicePage ? w.devicesUpdate : w.pairUpdate);
     if (state.devicePage || now.login) {
       const warn = now.edited || unsent();
       const refresh = () => {
@@ -1847,7 +1837,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       detached: true,
       handlesMissing: true,
       onFail: () => {
-        if (state.ring !== ring || state.mode === "blocked" || state.clearing || state.joining) return;
+        if (state.ring !== ring || state.mode === "blocked") return;
         const slot = element("section");
         slot.id = "ring";
         slot.append(button(w.retry, () => { if (state.ring === ring) { clearRing(); incoming(now); } }));
@@ -1870,7 +1860,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.pair = now;
     if (now.t === "Phone") {
       dialog.removeAttribute("closedby");
-      byId("dialog-close").disabled = false;
+      dialogClose.disabled = false;
       showStart(state.current);
       panel(w.pairToPhone, element("p", w.phoneHow));
       dialog.className = "pair";
@@ -1878,7 +1868,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     }
     if (now.t === "Moving") {
       dialog.setAttribute("closedby", "none");
-      byId("dialog-close").disabled = true;
+      dialogClose.disabled = true;
     }
     return withSheets(s => s.pairPanel(now), {
       detached: true,
@@ -1896,7 +1886,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     });
   }
 
-  function answer(text, action, cls, cancel = byId("dialog-close")) {
+  function answer(text, action, cls, cancel = dialogClose) {
     return button(text, e => {
       if (!dialog.open || !body.contains(e.currentTarget)) return;
       if (clicks.repeated(e)) return cancel.focus();
@@ -1914,7 +1904,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
 
   // Reuse the header's Invar chevron and the icon next to the AI invitation.
   function menuIcon(d) {
-    const svg = byId("history").querySelector("svg + svg").cloneNode(true);
+    const svg = historyBtn.querySelector("svg + svg").cloneNode(true);
     if (d) svg.firstElementChild.setAttribute("d", d);
     return svg;
   }
@@ -1949,32 +1939,31 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       }, "primary"));
     });
   }
-  function confirm(...a) { return withSheets(s => s.confirm(...a), { retry: () => confirm(...a) }); }
-  function menu(...a) { return withSheets(s => s.menu(...a), { retry: () => menu(...a) }); }
-  function showPrivacy() { return withSheets(s => s.showPrivacy(), { retry: showPrivacy }); }
-  function confirmClear() { return withSheets(s => s.confirmClear(), { retry: confirmClear }); }
-  function askDelete(r) { return withSheets(s => s.askDelete(r), { retry: () => askDelete(r) }); }
+  function sheetFn(name, retry, ...a) {
+    return withSheets(s => s[name](...a), { retry });
+  }
+  function confirm(...a) { return sheetFn("confirm", () => confirm(...a), ...a); }
+  function menu(...a) { return sheetFn("menu", () => menu(...a), ...a); }
+  function showPrivacy() { return sheetFn("showPrivacy", showPrivacy); }
+  function confirmClear() { return sheetFn("confirmClear", confirmClear); }
+  function askDelete(r) { return sheetFn("askDelete", () => askDelete(r), r); }
+  function restoreProfile(draft) {
+    profile(true, true);
+    const f = body.querySelector("input");
+    if (f) f.value = draft;
+  }
   function openDevices() {
     const field = body.querySelector("input");
     if (!field || !(state.devices?.length > 1)) return;
     if (state.save?.disabled && body.contains(state.save)) return;
     const draft = field.value;
-    const retry = () => {
-      profile(true, true);
-      const f = body.querySelector("input");
-      if (f) f.value = draft;
-      openDevices();
-    };
-    const missingOpts = {
-      edited: draft !== state.name,
-      back: () => {
-        if (state.pair?.t === "Loading") state.pair = null;
-        profile(true, true);
-        const f = body.querySelector("input");
-        if (f) f.value = draft;
+    return withSheets(s => s.openDevices(draft), {
+      retry: () => { restoreProfile(draft); openDevices(); },
+      missingOpts: {
+        edited: draft !== state.name,
+        back: () => { if (state.pair?.t === "Loading") state.pair = null; restoreProfile(draft); },
       },
-    };
-    return withSheets(s => s.openDevices(draft), { retry, missingOpts });
+    });
   }
   function deviceEntry() {
     const entry = byId("open-devices");
@@ -2009,9 +1998,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function sheet(kind) {
     dialog.className = "sheet " + kind;
     dialog.scrollTop = 0;
-    const heading = byId("dialog-title");
-    heading.tabIndex = -1;
-    heading.focus({ preventScroll: true });
+    dialogTitle.tabIndex = -1;
+    dialogTitle.focus({ preventScroll: true });
   }
 
   function profile(full = true, restoring = false) {
@@ -2063,7 +2051,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       clicks.shown();
       more.remove();
       dialog.classList.add("account");
-      setText(byId("dialog-title"), w.account);
+      setText(dialogTitle, w.account);
       const group = element("div", "", "account-group");
       const pair = accountRow(button(syncLabel, startPair), "M7 7h10l-2.5-2.5M17 17H7l2.5 2.5");
       pair.id = "account-pair";
@@ -2092,15 +2080,25 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     }
   }
 
+  function resetComposer() {
+    cancelCopy();
+    finishInvite(null);
+    stopActivity();
+    messages.clear();
+    press = space = null;
+    composer.value = "";
+    state.width = 0;
+  }
+
   // What the question said of their other devices holds for every retry.
   function clear(force, elsewhere) {
     if (state.clearing || state.mode !== "ready") return;
     state.clearing = { elsewhere };
     panel(w.clearing);
-    byId("dialog-close").disabled = true;
+    dialogClose.disabled = true;
     if (!command("ClearLocalChats", force, elsewhere)) {
       state.clearing = false;
-      byId("dialog-close").disabled = false;
+      dialogClose.disabled = false;
       dismiss();
     }
   }
@@ -2116,7 +2114,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const r = state.rooms.get(cid);
     if (r) {
       forgetAI(r);
-      r.item?.remove();
       state.rooms.delete(cid);
     }
     state.drafts.delete(cid);
@@ -2128,19 +2125,15 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const wasCurrent = r && state.current === r;
     if (dialog.open && (state.deleteRoom === r || (wasCurrent && dialog.classList.contains("options")))) closePanel();
     if (wasCurrent) {
-      cancelCopy();
-      finishInvite(null);
-      stopActivity();
-      messages.clear();
-      press = space = null;
-      composer.value = "";
-      state.width = 0;
+      resetComposer();
       state.current = state.fresh = room();
       state.fresh.firstVisit = !state.hasRooms && !!page;
       state.opened = state.touched = false;
     }
     if (!state.hasRooms) {
       sidebarCollapsed = false;
+      state.roomItems = [];
+      roomsView.clear();
       list.close();
       if (state.current === state.fresh && !state.touched) state.fresh.firstVisit = !!page;
     }
@@ -2150,23 +2143,20 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
 
   function cleared(removed = false, by = "") {
     sheetsReqSeq++;
-    finishInvite(null);
     tabDraft = null;
     commaBack = null;
     commaMod?.clearCommaSession?.();
     clearMeetingState();
-    stopActivity();
     clearRing();
     state.pairDone = false;
     state.beforeSign = null;
     state.clearing = state.elsewhere = state.composing = false;
     state.save = null;
-    byId("dialog-close").disabled = false;
+    dialogClose.disabled = false;
     closePanel();
     sidebarCollapsed = false;
     list.close();
-    messages.clear();
-    press = space = null;
+    resetComposer();
     state.rooms.clear();
     state.drafts.clear();
     state.devices = null;
@@ -2185,28 +2175,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.ws = undefined;
     state.doubts.clear();
     state.activity.clear();
-    cancelCopy();
-    composer.value = "";
-    state.width = 0;
-    rows.replaceChildren();
+    state.roomItems = [];
+    roomsView.clear();
     setText(byId("profile").lastElementChild, "");
-    setText(byId("dialog-title"), "");
+    setText(dialogTitle, "");
     tell(removed ? "" : w.cleared);
-    state.removed?.remove();
-    state.removed = null;
-    if (removed) {
-      const note = state.removed = element("section");
-      note.id = "removed-here";
-      note.setAttribute("role", "status");
-      const detail = element("p");
-      detail.id = "removed-detail";
-      if (by.trim()) {
-        const [before, after] = w.removedBy.split("{}");
-        detail.append(before, element("bdi", by), after, "\n");
-      }
-      detail.append(w.removedElsewhere);
-      note.append(element("h1", w.removedHere), detail);
-    }
+    hideRemoved();
+    state.removed = removed ? { by, kept: false } : null;
     draw();
     if (!mobile.matches) composer.focus();
   }
@@ -2256,7 +2231,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       if (from !== state.from || state.enter || !from.channel_id) return;
       // Borrow only the editor. Neither the open room nor the new-chat
       // card owns anything typed while this invitation is pending.
-      state.enter = { ...room(), before: draft(), history: !byId("history").hidden, fromList: modalList(), offer, lines: [] };
+      state.enter = { ...room(), before: draft(), history: !historyBtn.hidden, fromList: modalList(), offer, lines: [] };
       dialog.close();
       list.close();
       tell("");
@@ -2292,7 +2267,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   function joinHelp(r) {
-    const area = byId("notice");
+    const area = noticeArea;
     const status = lines(r.error || w.joining);
     status.setAttribute("role", "status");
     const actions = element("div", "", "chat-actions");
@@ -2358,7 +2333,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (r === state.current && !state.joining && state.mode === "ready" && !ended(r) &&
         !link.is_app_link && link.visible !== false && !disconnected() &&
         (confirmed || before?.state === "PendingAdmit" || r.words?.id === link.link_id) &&
-        !modalList() && !dialog.open && (state.receipt || !byId("chat-note").textContent)) {
+        !modalList() && !dialog.open && (state.receipt || !chatNote.textContent)) {
       tell(named(w.joined, agentName(link, w)), false, link.link_id);
     }
     link.state = "Connected";
@@ -2416,7 +2391,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
           // A failure can be retried after this request. Leave an active
           // login or the phone instructions in front until they finish.
           if (state.pair && !state.pair.login && state.pair.t !== "Phone") closePanel();
-          if ([w.alsoOnPhone, w.alsoOnComputer].includes(byId("chat-note").textContent)) tell("");
+          if ([w.alsoOnPhone, w.alsoOnComputer].includes(chatNote.textContent)) tell("");
           incoming({ t: x, a: [y, z] });
           break;
         }
@@ -2451,7 +2426,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         r.channel = x;
         state.identity ||= x.people?.find(p => p.me)?.user_id;
         if (kept) {
-          state.removed.querySelector("p").append("\n", w.keptHere);
+          state.removed.kept = true;
+          showRemoved();
           if (state.mode === "ready" && !dialog.open && !occupied()) showList();
         }
         if (ended(r) || !writable(r)) forgetAI(r);
@@ -2610,7 +2586,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         if (!state.clearing) return;
         const { elsewhere } = state.clearing;
         state.clearing = false;
-        byId("dialog-close").disabled = false;
+        dialogClose.disabled = false;
         if (ask_again) return confirmClear();
         panel(w.clearFailed, element("p", clear_text || x), answer(w.retry, () => clear(retry_force, elsewhere), "primary"));
         if (can_force) body.append(answer(w.force, () => clear(true, elsewhere), "danger"));
@@ -2742,7 +2718,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     hold();
     state.clearing = false;
     state.save = null;
-    byId("dialog-close").disabled = false;
+    dialogClose.disabled = false;
     closePanel();
     sidebarCollapsed = false;
     list.close();
@@ -2792,7 +2768,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (samePress(e, state.current) && waiting(state.current)) fromWindow(false);
   };
   homeAI.onclick = ai.onclick = e => { if (samePress(e, state.current)) openAiSheet(); };
-  byId("history").onclick = backFromRoom;
+  historyBtn.onclick = backFromRoom;
 
   let rowClick;
   function releaseRows() {
@@ -2831,7 +2807,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     list.close();
     draw();
   };
-  byId("dialog-close").onclick = dismiss;
+  dialogClose.onclick = dismiss;
   // Escape can target the body and fire a non-cancelable dialog cancel
   // before keyup. Only a fresh press after the digits appear can dismiss.
   window.addEventListener("keydown", e => {
@@ -2883,10 +2859,10 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   sheetCtx = {
     state, w, lang, safari, download, assets, syncLabel, dialog, body, clicks,
     element, button, label, setText, byId, tr5, avatar, robot, menuIcon,
-    showAgentName, showAIAction, memberName, agentName, canFold, ended, named, peerName,
+    agentName, canFold, ended, named, peerName,
     roomAIs, roomName, waiting, canRecall, recall, want, canPair, startPair,
     loadComma, loadSheet, missing, command, clear, disconnected, historyLevel,
-    panel, answer, quietFocus, dismiss, profile, root, list, rows, composer,
+    panel, answer, quietFocus, dismiss, profile, root, list, rows,
     encoder, phone, get, select, tell, icon, requestInvite, modalList, writable,
     closePanel, sheet, draftSpot, draftWarn, unsent, showStart, install, clearRing,
     startSignIn, offerRefresh, copyLocalAi, clearMeetingLoadError,

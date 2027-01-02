@@ -44,6 +44,8 @@ export function icon(d) {
   return node;
 }
 
+export const ROBOT_D = "M12 7V3m-1 0h2M7 7h10q4 0 4 4v6q0 4-4 4H7q-4 0-4-4v-6q0-4 4-4ZM9 13v2m6-2v2M1 13v2m22-2v2";
+
 export function robot() {
-  return icon("M12 7V3m-1 0h2M7 7h10q4 0 4 4v6q0 4-4 4H7q-4 0-4-4v-6q0-4 4-4ZM9 13v2m6-2v2M1 13v2m22-2v2");
+  return icon(ROBOT_D);
 }
