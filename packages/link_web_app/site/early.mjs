@@ -38,7 +38,7 @@ const listing = route === "/" && !pendingHash ? noDatabase() : null;
 // for the first paint, the early fetch and the eventual pairing screen.
 const visitsPair = !embedded && route === "/pair";
 const phone = matchMedia("(pointer: coarse)").matches;
-const joining = back !== null || (!!pendingHash && !/^(?:call|call-room)=/.test(pendingHash)) || (visitsPair && !phone);
+const joining = back !== null || !!pendingHash || (visitsPair && !phone);
 if (embedded || joining) document.documentElement.classList.add("joining");
 
 // Share one fetch with the module. A preload can still cause WebKit to

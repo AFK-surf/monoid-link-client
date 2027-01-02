@@ -3372,7 +3372,8 @@ test("leaveCall(true) closes stage immediately, sends ended only after 200, seri
       assert.equal(sentEvents.length, 0, "failed /meeting/end must NOT emit ended");
       const notice = h.root.querySelector(".ml-float-notice");
       assert.ok(notice);
-      assert.equal(notice.textContent, "结束通话失败，请稍后重试");
+      assert.equal(notice.querySelector(".ml-float-notice-text").textContent, "结束通话失败，请稍后重试");
+      assert.ok(notice.querySelector(".ml-float-notice-close"), "notice must have a close button");
     } finally {
       if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
       h.restore();
@@ -3624,7 +3625,9 @@ test("R2 P1-2(a/b/c): terminal expiry, 503 retry exhaustion, and empty candidate
       assert.equal(activeIntervals.size, 0, "timer interval must be cleared on guest expiry");
       const notice = h.root.querySelector(".ml-float-notice");
       assert.ok(notice, "error notice must remain visible");
-      assert.equal(notice.textContent, "通话链接已失效，请回原应用重新点击「加入通话」");
+      assert.equal(notice.querySelector(".ml-float-notice-text").textContent, "通话链接已失效，请回原应用重新点击「加入通话」");
+      assert.ok(notice.querySelector(".ml-float-notice-close"), "notice must have a close button");
+      assert.equal(notice.querySelector(".ml-float-notice-retry"), null, "expired link must not show retry");
     } finally {
       if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
       globalThis.fetch = origFetch;
@@ -3722,7 +3725,9 @@ test("R2 P1-2(a/b/c): terminal expiry, 503 retry exhaustion, and empty candidate
       assert.equal(activeIntervals.size, 0, "timer interval must be cleared after retry exhaustion");
       const notice = h.root.querySelector(".ml-float-notice");
       assert.ok(notice, "error notice must remain visible after retry exhaustion");
-      assert.equal(notice.textContent, "通话连接已断开");
+      assert.equal(notice.querySelector(".ml-float-notice-text").textContent, "通话连接已断开");
+      assert.ok(notice.querySelector(".ml-float-notice-close"), "connectionLost notice must have close button");
+      assert.ok(notice.querySelector(".ml-float-notice-retry"), "connectionLost notice must have retry button");
     } finally {
       if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
       globalThis.setTimeout = origSetTimeout;
@@ -3773,7 +3778,9 @@ test("R2 P1-2(a/b/c): terminal expiry, 503 retry exhaustion, and empty candidate
       assert.equal(activeIntervals.size, 0, "timer interval must stop when connect() returns false");
       const notice = h.root.querySelector(".ml-float-notice");
       assert.ok(notice, "error notice must be displayed on no_pop");
-      assert.equal(notice.textContent, "暂时无法建立通话");
+      assert.equal(notice.querySelector(".ml-float-notice-text").textContent, "暂时无法建立通话");
+      assert.ok(notice.querySelector(".ml-float-notice-close"), "notice must have close button");
+      assert.ok(notice.querySelector(".ml-float-notice-retry"), "callFailed notice must have retry button");
     } finally {
       if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
       globalThis.setInterval = origSetInterval;
@@ -5161,6 +5168,461 @@ test("join, mute, unmute, and leave succeed cleanly when AudioContext is unavail
     assert.equal(h.ui.getState().inCall, false);
   } finally {
     await h.ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("M-P0-1 + M-P2-12: call button guards double-click/room-switch and confirms when call appeared after click", async () => {
+  const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
+  assert.match(chatSrc, /callBtnLoading/);
+  assert.match(chatSrc, /callBtnClickSeq\+\+/);
+  assert.match(chatSrc, /captured\.clickSeq !== callBtnClickSeq/);
+  assert.match(chatSrc, /ui\.openEntryPopover\(captured\)/);
+  assert.doesNotMatch(chatSrc, /ensureMeeting\(\)\.then\(ui => \{[\s\S]{0,400}\}, \(\) => \{\}\)/);
+
+  const h = createMeetingDomHarness();
+  let joined = 0;
+  let room = { id: "room-a", name: "Alpha", writable: true, madeByMe: true, hasComma: false, isHome: false };
+  const ui = mountMeeting({
+    root: h.root,
+    lang: "zh",
+    getRoom: () => room,
+    meetingRequest: async () => {
+      joined++;
+      return { ok: false, status: 500, body: "{}" };
+    },
+  });
+  try {
+    // Seed an active call in room-a, then pass intent with wasActive:false (user clicked Start call before call started).
+    ui.setChannelMeeting("room-a", { call_id: "call-live-1", started_at_ms: Date.now() });
+    ui.openEntryPopover({ roomId: "room-a", activeCallId: "", wasActive: false, clickSeq: 1 });
+    assert.equal(joined, 0, "must NOT silently join when room became active after click");
+    const pop = h.root.querySelector(".ml-popover");
+    assert.ok(pop, "must show explicit join confirmation popover");
+    assert.equal(pop.querySelector(".ml-popover-title").textContent, "当前房间已有通话");
+    assert.equal(pop.querySelector(".ml-primary-pill").textContent, "加入通话");
+
+    // Stale room intent must be ignored completely.
+    ui.openEntryPopover({ roomId: "room-b", activeCallId: "", wasActive: false, clickSeq: 2 });
+    assert.equal(joined, 0);
+  } finally {
+    if (ui.getState().inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("M-P0-2: Comma AI transparency disclosure renders in 5 locales and sets ai_transcribing=true", async () => {
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
+    const w = wordsFor(lang);
+    assert.ok(w.commaDisclosure && /Comma/.test(w.commaDisclosure), `missing commaDisclosure for ${lang}`);
+    assert.ok(w.me && w.member && w.close && w.guestNetworkFailed && w.joinOngoingTitle && w.inCallInRoom("R"));
+    assert.equal(w.inCallInRoom("R").includes("·"), false, `no middot in ${lang} inCallInRoom`);
+  }
+  const bTrue = JSON.parse(buildMeetingLifecycleBody({ kind: "started", callId: "c-comma", aiTranscribing: true }));
+  assert.equal(bTrue.meeting.ai_transcribing, true);
+  const bDefault = JSON.parse(buildMeetingLifecycleBody({ kind: "started", callId: "c-nocomma" }));
+  assert.equal(bDefault.meeting.ai_transcribing, false);
+
+  const h = createMeetingDomHarness();
+  const sentEvents = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "en",
+      getRoom: () => ({ id: "ch-comma-ui", name: "Sync", writable: true, madeByMe: true, hasComma: true, isHome: false }),
+      myName: () => "Lin",
+      sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-comma-ui",
+          ticket: "tok-c",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-lin",
+          can_moderate: true,
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+
+    ui.openEntryPopover();
+    const popComma = h.root.querySelector(".ml-popover-comma");
+    assert.ok(popComma && /Comma assistant/.test(popComma.textContent));
+
+    await ui.joinRoomCall("ch-comma-ui");
+    const banner = h.root.querySelector(".ml-comma-banner");
+    assert.ok(banner && /Comma assistant/.test(banner.textContent));
+
+    h.sockets[0].onopen();
+    h.sockets[0].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+    await new Promise(r => setTimeout(r, 15));
+    const started = sentEvents.find(e => e.body.meeting?.kind === "started");
+    assert.ok(started);
+    assert.equal(started.body.meeting.ai_transcribing, true);
+
+    await ui.leaveCall(true);
+    await new Promise(r => setTimeout(r, 15));
+    const ended = sentEvents.find(e => e.body.meeting?.kind === "ended");
+    assert.ok(ended);
+    assert.equal(ended.body.meeting.ai_transcribing, true);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("M-P1-1 + M-P1-2: redeemAndJoin waits for valid session before mic, distinguishes 404/410 vs 5xx/offline, and notices close on ×/Esc", async () => {
+  const earlySrc = fs.readFileSync(new URL("./early.mjs", import.meta.url), "utf8");
+  assert.match(earlySrc, /joining\s*=\s*back\s*!==\s*null\s*\|\|\s*!!pendingHash/);
+  const bootSrc = fs.readFileSync(new URL("./boot.mjs", import.meta.url), "utf8");
+  assert.match(bootSrc, /pendingCall/);
+  const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
+  assert.match(chatSrc, /showMeetingLoadError\(\(\) => openCallHandoff\(call\)\)/);
+
+  const h = createMeetingDomHarness();
+  const keyListeners = [];
+  globalThis.document.addEventListener = (type, fn) => { if (type === "keydown") keyListeners.push(fn); };
+  globalThis.document.removeEventListener = (type, fn) => {
+    if (type !== "keydown") return;
+    const i = keyListeners.indexOf(fn);
+    if (i >= 0) keyListeners.splice(i, 1);
+  };
+  let micCalls = 0;
+  const origFetch = globalThis.fetch;
+  let redeemMode = "404";
+  const ui = mountMeeting({
+    root: h.root,
+    lang: "zh",
+    getRoom: () => null,
+    myName: () => "Guest",
+  });
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: async () => { micCalls++; return new globalThis.MediaStream([makeFakeTrack("audio")]); } },
+    });
+    globalThis.fetch = async () => {
+      if (redeemMode === "404") return { ok: false, status: 404, json: async () => ({}) };
+      if (redeemMode === "410") return { ok: false, status: 410, json: async () => ({}) };
+      if (redeemMode === "503") return { ok: false, status: 503, json: async () => ({}) };
+      throw new TypeError("Failed to fetch");
+    };
+
+    // 404 -> no mic prompt, guestExpired, close button works, no retry button.
+    await ui.redeemAndJoin("tok-expired-404");
+    assert.equal(micCalls, 0, "404 handoff must never request mic");
+    let notice = h.root.querySelector(".ml-float-notice");
+    assert.ok(notice);
+    assert.equal(notice.querySelector(".ml-float-notice-text").textContent, wordsFor("zh").guestExpired);
+    assert.equal(notice.querySelector(".ml-float-notice-retry"), null);
+    notice.querySelector(".ml-float-notice-close").onclick();
+    assert.equal(h.root.querySelector(".ml-float-notice"), null, "× button must dismiss notice");
+
+    // 503 -> no mic prompt, guestNetworkFailed WITH retry button, Esc closes.
+    redeemMode = "503";
+    await ui.redeemAndJoin("tok-503");
+    assert.equal(micCalls, 0, "503 handoff must never request mic");
+    notice = h.root.querySelector(".ml-float-notice");
+    assert.ok(notice);
+    assert.equal(notice.querySelector(".ml-float-notice-text").textContent, wordsFor("zh").guestNetworkFailed);
+    assert.ok(notice.querySelector(".ml-float-notice-retry"), "503 error must offer retry");
+    for (const fn of [...keyListeners]) fn({ key: "Escape" });
+    assert.equal(h.root.querySelector(".ml-float-notice"), null, "Escape must dismiss notice");
+
+    // Network throw -> no mic prompt, guestNetworkFailed WITH retry button.
+    redeemMode = "net";
+    await ui.redeemAndJoin("tok-offline");
+    assert.equal(micCalls, 0, "network failure must never request mic");
+    notice = h.root.querySelector(".ml-float-notice");
+    assert.ok(notice);
+    assert.equal(notice.querySelector(".ml-float-notice-text").textContent, wordsFor("zh").guestNetworkFailed);
+    assert.ok(notice.querySelector(".ml-float-notice-retry"));
+  } finally {
+    if (ui.getState().inCall) await ui.leaveCall(false);
+    globalThis.fetch = origFetch;
+    h.restore();
+  }
+});
+
+test("M-P1-3 + T2 #2: authoritative ChannelMeeting blocks stale MeetingEvent, sends expected_call_id on join, and dedups second user started", async () => {
+  const h = createMeetingDomHarness();
+  const roomState = new Map();
+  const joinBodies = [];
+  const sentEvents = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-auth", name: "Core", writable: true, madeByMe: false, hasComma: false, isHome: false }),
+      onRoomMeetingChange: (cid, info) => {
+        if (info?.call_id) roomState.set(cid, info);
+        else roomState.delete(cid);
+      },
+      myName: () => "Bob",
+      sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+      meetingRequest: async (_cid, op, payloadJson) => {
+        if (op === "join") {
+          const payload = JSON.parse(payloadJson);
+          joinBodies.push(payload);
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              call_id: "call-live-2",
+              ticket: "tok-b",
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-bob",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }),
+          };
+        }
+        return { ok: true, status: 200, body: "{}" };
+      },
+    });
+
+    // Authoritative empty snapshot blocks stale historical started event.
+    ui.setChannelMeeting("ch-auth", null);
+    ui.receiveMeetingEvent("ch-auth", 1, "u-a", "Alice", false, Date.now() - 10_000, buildMeetingLifecycleBody({ kind: "started", callId: "call-old" }));
+    assert.equal(roomState.has("ch-auth"), false, "stale started must not overwrite authoritative null");
+
+    // Authoritative active call -> old ended event must NOT clear it.
+    ui.setChannelMeeting("ch-auth", { call_id: "call-live-2", started_at_ms: Date.now() });
+    ui.receiveMeetingEvent("ch-auth", 2, "u-a", "Alice", false, Date.now(), buildMeetingLifecycleBody({ kind: "ended", callId: "call-old", durationSec: 12 }));
+    assert.equal(roomState.get("ch-auth")?.call_id, "call-live-2", "old ended must not wipe newer call");
+
+    // Joining existing call sends expected_call_id and does NOT emit duplicate started when Alice is already present.
+    await ui.joinRoomCall("ch-auth");
+    assert.equal(joinBodies[0].expected_call_id, "call-live-2");
+    h.sockets[0].onopen();
+    h.sockets[0].onmessage({
+      data: JSON.stringify({
+        type: "welcome",
+        participants: [
+          { pid: "p-alice", display_name: "Alice" },
+          { pid: "p-bob", display_name: "Bob" },
+        ],
+      }),
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 0, "joining existing call must not emit duplicate started");
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("M-P1-4 + M-P1-5 + T2 #1/#5: home collapse floating bar, room jump-back, centered new chat, dynamic resize, and localized names", async () => {
+  const h = createMeetingDomHarness();
+  const mmListeners = [];
+  let isMobile = false;
+  globalThis.matchMedia = () => ({
+    get matches() { return isMobile; },
+    addEventListener(type, fn) { if (type === "change") mmListeners.push(fn); },
+    removeEventListener() {},
+  });
+  let isHome = false;
+  let curRoomId = "ch-design";
+  const returnedRooms = [];
+  const callStates = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: curRoomId, name: curRoomId === "ch-design" ? "设计评审" : "", writable: true, madeByMe: true, hasComma: false, isHome }),
+      getRoomName: id => (id === "ch-design" ? "设计评审" : ""),
+      onReturnToRoom: id => { returnedRooms.push(id); isHome = false; curRoomId = id; },
+      onInCallChange: (active, meta) => callStates.push({ active, ...meta }),
+      myName: () => "",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-home",
+          ticket: "tok-h",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-me",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+    await ui.joinRoomCall("ch-design");
+    // Localized fallback name when myName is empty and no participants yet.
+    const tag = h.root.querySelector(".ml-tile-tag");
+    assert.ok(tag && tag.children.map(c => c.textContent || "").join("").includes("我"));
+
+    // Dynamic viewport resize switches expanded stage to fullscreen.
+    isMobile = true;
+    for (const fn of mmListeners) fn({ matches: true });
+    assert.ok(h.root.querySelector(".ml-stage").classList.contains("is-fullscreen"));
+
+    // Collapse for home shows floating bar with room name and clickable jump-back.
+    isHome = true;
+    curRoomId = "";
+    ui.collapseForHome();
+    const stage = h.root.querySelector(".ml-stage");
+    assert.ok(stage.classList.contains("is-collapsed"));
+    assert.ok(stage.classList.contains("is-floating-home"));
+    assert.equal(callStates.at(-1)?.collapsed, true);
+    const barLeft = stage.querySelector(".ml-collapsed-left");
+    assert.equal(barLeft.tagName, "BUTTON");
+    assert.ok(stage.querySelector(".ml-collapsed-name").textContent.includes("设计评审"));
+    assert.equal(stage.querySelector(".ml-collapsed-name").textContent.includes("·"), false);
+    barLeft.onclick();
+    assert.deepEqual(returnedRooms, ["ch-design"]);
+    assert.equal(ui.getState().collapsed, false);
+
+    // collapseStage on new chat notifies collapsed=true for centered blank new-chat layout.
+    ui.collapseStage();
+    assert.equal(ui.getState().collapsed, true);
+    assert.equal(callStates.at(-1)?.collapsed, true);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("M-P1-13: rollbackSenderFailure emits updated media_state after failed replaceTrack", async () => {
+  const sent = [];
+  class FakeWS {
+    constructor() { this.readyState = 1; }
+    send(d) { sent.push(JSON.parse(d)); }
+    close() { this.readyState = 3; }
+  }
+  const failSender = {
+    track: null,
+    async replaceTrack() { throw new Error("replaceTrack_boom"); },
+  };
+  class FakePC {
+    constructor() { this.connectionState = "connected"; this.localDescription = { sdp: "v=0" }; }
+    addTransceiver(kind) {
+      return {
+        sender: kind === "audio" || (kind && kind.kind === "audio") ? failSender : { track: null, async replaceTrack() {} },
+        setCodecPreferences() {},
+      };
+    }
+    async createOffer() { return { sdp: "v=0" }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    close() {}
+  }
+  const client = createMeetingClient({
+    WebSocketImpl: FakeWS,
+    RTCPeerConnectionImpl: FakePC,
+    initialMicOn: true,
+  });
+  await client.connect({
+    call_id: "call-rb",
+    ticket: "tok-rb",
+    exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+    candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+  });
+  await client.handleSignal({ type: "welcome", participants: [] });
+  sent.length = 0;
+  const audioTrack = makeFakeTrack("audio");
+  await client.setLocalStream({
+    getTracks: () => [audioTrack],
+    getAudioTracks: () => [audioTrack],
+    getVideoTracks: () => [],
+  });
+  const mediaStates = sent.filter(m => m.type === "media_state");
+  assert.ok(mediaStates.length >= 1, "rollbackSenderFailure must call sendMediaState()");
+  assert.equal(mediaStates.at(-1).audio_muted, true);
+  client.disconnect(false);
+});
+
+test("M-P2-3: rooms.mjs localizes meeting lifecycle events across all 5 languages", async () => {
+  const { listText, meetingEventText } = await import("./rooms.mjs");
+  const { chatWords } = await import("./chat-words.mjs");
+  const messagesSrc = fs.readFileSync(new URL("./messages.mjs", import.meta.url), "utf8");
+  assert.match(messagesSrc, /meetingEventText/);
+
+  const startedMsg = { text: "发起了通话", speaker_role: "SystemNote", meeting: { kind: "started", duration_sec: 0 } };
+  const endedMinMsg = { text: "通话已结束，历时 3 分钟", speaker_role: "SystemNote", meeting: { kind: "ended", duration_sec: 180 } };
+  const endedSecMsg = { text: "通话已结束，历时 45 秒", speaker_role: "SystemNote", meeting: { kind: "ended", duration_sec: 45 } };
+  const endedBareMsg = { text: "通话已结束", speaker_role: "SystemNote", meeting: { kind: "ended", duration_sec: 0 } };
+  const fallbackStartedMsg = { shown_body: "发起了通话", speaker_role: "SystemNote", note: { t: "System", text: "发起了通话" } };
+
+  for (const [lang, expected] of [
+    ["zh", { started: "发起了通话", min: "通话已结束，历时 3 分钟", sec: "通话已结束，历时 45 秒", bare: "通话已结束" }],
+    ["zh-TW", { started: "發起了通話", min: "通話已結束，歷時 3 分鐘", sec: "通話已結束，歷時 45 秒", bare: "通話已結束" }],
+    ["en", { started: "Started a call", min: "Call ended (3 min)", sec: "Call ended (45 sec)", bare: "Call ended" }],
+    ["ja", { started: "通話を開始しました", min: "通話が終了しました（3 分）", sec: "通話が終了しました（45 秒）", bare: "通話が終了しました" }],
+    ["ko", { started: "통화를 시작했어요", min: "통화가 종료됐어요 (3분)", sec: "통화가 종료됐어요 (45초)", bare: "통화가 종료됐어요" }],
+  ]) {
+    const w = chatWords(lang);
+    assert.equal(meetingEventText(startedMsg, w), expected.started);
+    assert.equal(listText(startedMsg, w), expected.started);
+    assert.equal(listText(fallbackStartedMsg, w), expected.started);
+    assert.equal(meetingEventText(endedMinMsg, w), expected.min);
+    assert.equal(meetingEventText(endedSecMsg, w), expected.sec);
+    assert.equal(meetingEventText(endedBareMsg, w), expected.bare);
+  }
+});
+
+test("beginCall clears stale expected_call_id on HTTP 409 without blind retry", async () => {
+  const h = createMeetingDomHarness();
+  const roomState = new Map();
+  const roomChanges = [];
+  const joinPayloads = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "room-409", name: "Standup", writable: true, madeByMe: false, hasComma: false, isHome: false }),
+      onRoomMeetingChange: (cid, info) => {
+        roomChanges.push([cid, info]);
+        if (info?.call_id) roomState.set(cid, info);
+        else roomState.delete(cid);
+      },
+      myName: () => "Bob",
+      meetingRequest: async (_cid, op, payloadJson) => {
+        if (op === "join") joinPayloads.push(JSON.parse(payloadJson));
+        return { ok: false, status: 409, body: "{\"error\":\"call_changed\"}" };
+      },
+    });
+    ui.setChannelMeeting("room-409", { call_id: "call-stale", started_at_ms: Date.now() - 30_000 });
+    assert.equal(roomState.get("room-409")?.call_id, "call-stale");
+
+    await ui.joinRoomCall("room-409");
+    assert.equal(joinPayloads[0].expected_call_id, "call-stale");
+    assert.equal(roomState.has("room-409"), false, "409 must clear stale roomMeetings entry");
+    assert.deepEqual(roomChanges.at(-1), ["room-409", null]);
+    assert.equal(ui.getState().inCall, false);
+
+    // Late/historical started event for the ended call_id must not resurrect it.
+    ui.receiveMeetingEvent("room-409", 1, "u-a", "Alice", false, Date.now(), buildMeetingLifecycleBody({ kind: "started", callId: "call-stale" }));
+    assert.equal(roomState.has("room-409"), false, "marked-ended stale call_id must not resurrect");
+
+    const notice = h.root.querySelector(".ml-float-notice");
+    assert.ok(notice);
+    assert.equal(notice.querySelector(".ml-float-notice-text").textContent, wordsFor("zh").callFailed);
+    assert.ok(notice.querySelector(".ml-float-notice-close"), "notice must remain dismissible");
+    assert.equal(notice.querySelector(".ml-float-notice-retry"), null, "409 stale call must not offer blind retry");
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
     h.restore();
   }
 });

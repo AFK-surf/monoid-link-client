@@ -282,6 +282,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function select(next) {
     const r = state.current;
     if (r !== next) {
+      callBtnClickSeq++;
       stopActivity();
       r.draft = draft();
       restoreDraft(next);
@@ -464,9 +465,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   let inviteWait = null, commaMod = null, commaBack = null, privacyMark = null;
-  let meetingMod = null, meetingUI = null, meetingLoadPromise = null, meetingReqSeq = 0, meetingInCall = false;
+  let meetingMod = null, meetingUI = null, meetingLoadPromise = null, meetingReqSeq = 0;
+  let meetingInCall = false, meetingCollapsed = false, meetingActiveRoomId = "";
+  let callBtnClickSeq = 0, callBtnLoading = false, callBtnLoadingRoomId = "";
+  let meetingLoadErrEl = null, meetingLoadErrKeyOff = null;
   const meetingPending = new Map();
   const meetingRooms = new Map();
+  const meetingAuthoritative = new Set();
   const meetingEventBuffer = new Map();
   const MEETING_BUFFER_LIMIT = 200;
   const callLabels = ({
@@ -481,6 +486,44 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   const loadComma = () => (commaMod ? Promise.resolve(commaMod) : import(assets.comma || new URL("comma.mjs", import.meta.url).href).then(m => (commaMod = m)));
   const loadMeeting = () => (meetingMod ? Promise.resolve(meetingMod) : import(assets.meeting || new URL("meeting.mjs", import.meta.url).href).then(m => (meetingMod = m)));
 
+  function clearMeetingLoadError() {
+    meetingLoadErrKeyOff?.();
+    meetingLoadErrKeyOff = null;
+    meetingLoadErrEl?.remove();
+    meetingLoadErrEl = null;
+  }
+
+  function showMeetingLoadError(onRetry) {
+    clearMeetingLoadError();
+    const box = element("div", "", "ml-load-err");
+    box.setAttribute("role", "alert");
+    box.append(element("span", w.bad));
+    if (typeof onRetry === "function") {
+      const retry = button(w.retry, () => { clearMeetingLoadError(); onRetry(); }, "ml-load-err-retry");
+      retry.type = "button";
+      box.append(retry);
+    }
+    const close = button("×", clearMeetingLoadError, "ml-load-err-close");
+    close.type = "button";
+    label(close, w.close);
+    box.append(close);
+    root.append(box);
+    meetingLoadErrEl = box;
+    const onKey = e => { if (e.key === "Escape") clearMeetingLoadError(); };
+    document.addEventListener("keydown", onKey, true);
+    meetingLoadErrKeyOff = () => document.removeEventListener("keydown", onKey, true);
+  }
+
+  function roomHasComma(r) {
+    if (!r) return false;
+    for (const l of r.links.values()) {
+      if (l.is_app_link || l.visible === false || l.state !== "Connected") continue;
+      if (/comma/i.test(`${l.label || ""} ${l.agent_label || ""}`)) return true;
+    }
+    const ais = roomAIs(r, w);
+    return [...ais.mine, ...ais.theirs].some(ai => /comma/i.test(`${ai.label || ""} ${ai.product || ""}`));
+  }
+
   function makeCallSvg() {
     const ns = "http://www.w3.org/2000/svg";
     const s = document.createElementNS(ns, "svg");
@@ -493,6 +536,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   let callBtn = null;
+  function syncCallBtnBusy() {
+    if (!callBtn) return;
+    const busyHere = callBtnLoading && !!state.current?.id && callBtnLoadingRoomId === state.current.id;
+    callBtn.disabled = busyHere;
+    if (busyHere) callBtn.setAttribute("aria-busy", "true");
+    else callBtn.removeAttribute("aria-busy");
+  }
   function updateCallButton(showInRoom = false) {
     if (!assets.meeting) return;
     if (!callBtn) {
@@ -503,11 +553,38 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       callBtn.type = "button";
       callBtn.onclick = () => {
         const r = state.current;
-        if (!r?.id || meetingInCall) return;
+        if (!r?.id || meetingInCall || callBtnLoading) return;
+        const activeInfo = meetingRooms.get(r.id);
+        const captured = {
+          roomId: r.id,
+          activeCallId: activeInfo?.call_id || "",
+          wasActive: !!activeInfo?.call_id,
+          clickSeq: ++callBtnClickSeq,
+        };
+        callBtnLoading = true;
+        callBtnLoadingRoomId = captured.roomId;
+        syncCallBtnBusy();
+        const runRetry = () => {
+          if (state.current?.id === captured.roomId && !meetingInCall) callBtn?.onclick?.();
+        };
         ensureMeeting().then(ui => {
+          callBtnLoading = false;
+          callBtnLoadingRoomId = "";
+          syncCallBtnBusy();
+          if (state.current?.id !== captured.roomId || meetingInCall || front || state.enter || captured.clickSeq !== callBtnClickSeq) {
+            return;
+          }
+          clearMeetingLoadError();
           ui.syncRoom();
-          ui.openEntryPopover();
-        }, () => {});
+          ui.openEntryPopover(captured);
+        }, () => {
+          callBtnLoading = false;
+          callBtnLoadingRoomId = "";
+          syncCallBtnBusy();
+          if (state.current?.id === captured.roomId && !meetingInCall && !front && !state.enter && captured.clickSeq === callBtnClickSeq) {
+            showMeetingLoadError(runRetry);
+          }
+        });
       };
       const me = byId("app-me");
       if (me) actions.insertBefore(callBtn, me);
@@ -526,10 +603,16 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     } else {
       label(callBtn, callLabels[0]);
     }
+    syncCallBtnBusy();
   }
 
   function clearMeetingState() {
+    callBtnClickSeq++;
+    callBtnLoading = false;
+    callBtnLoadingRoomId = "";
+    clearMeetingLoadError();
     meetingRooms.clear();
+    meetingAuthoritative.clear();
     meetingEventBuffer.clear();
     for (const [reqId, pending] of meetingPending) {
       clearTimeout(pending.timer);
@@ -537,6 +620,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       pending.reject?.(new Error("cleared"));
     }
     meetingInCall = false;
+    meetingCollapsed = false;
+    meetingActiveRoomId = "";
     meetingUI?.leaveCall(false);
     meetingUI?.clearMeetings?.();
     updateCallButton(false);
@@ -574,14 +659,50 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         resolveAvatarIdx: resolveMeetingAvatarIdx,
         getRoom: () => {
           const r = state.current;
-          return r?.id ? { id: r.id, writable: writable(r), madeByMe: !!r.channel?.made_by_me } : null;
+          return r?.id
+            ? {
+                id: r.id,
+                name: roomName(r, w),
+                writable: writable(r),
+                madeByMe: !!r.channel?.made_by_me,
+                hasComma: roomHasComma(r),
+                isHome: front,
+              }
+            : { id: "", name: "", writable: false, madeByMe: false, hasComma: false, isHome: front };
+        },
+        getRoomName: id => {
+          const r = state.rooms.get(id);
+          return r ? roomName(r, w) : "";
+        },
+        onReturnToRoom: id => {
+          const target = id && state.rooms.get(id);
+          if (!target) return;
+          returnTo = null;
+          state.opened = true;
+          if (front) closeSite();
+          select(target);
         },
         getMyRootId: () => state.me?.root_id || "",
         myName: () => state.name || "",
         initialMeetings: meetingRooms,
-        onInCallChange: active => {
-          meetingInCall = !!active;
+        initialAuthoritative: meetingAuthoritative,
+        onRoomMeetingChange: (cid, info) => {
+          if (!cid) return;
+          if (info && info.call_id) meetingRooms.set(cid, info);
+          else meetingRooms.delete(cid);
           updateCallButton(state.mode === "ready" && !front && !state.enter);
+        },
+        onInCallChange: (active, meta) => {
+          const wasActive = meetingInCall;
+          const wasCollapsed = meetingCollapsed;
+          const wasRoomId = meetingActiveRoomId;
+          meetingInCall = !!active;
+          meetingCollapsed = !!meta?.collapsed;
+          meetingActiveRoomId = String(meta?.roomId || "");
+          updateCallButton(state.mode === "ready" && !front && !state.enter);
+          if (wasActive !== meetingInCall || wasCollapsed !== meetingCollapsed || wasRoomId !== meetingActiveRoomId) {
+            schedule();
+          }
         },
         sendMeetingEvent: (cid, cmid, bodyJson) => command("SendMeetingEvent", cid, cmid, bodyJson),
         meetingRequest: (cid, op, payloadJson) => new Promise((resolve, reject) => {
@@ -608,10 +729,14 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
   function openCallHandoff(call) {
     if (!call || !assets.meeting) return;
+    clearMeetingLoadError();
     ensureMeeting().then(ui => {
+      clearMeetingLoadError();
       if (call.kind === "token") ui.redeemAndJoin(call.value);
       else if (call.kind === "room") ui.joinRoomCall(call.value);
-    }, () => {});
+    }, () => {
+      showMeetingLoadError(() => openCallHandoff(call));
+    });
   }
   function finishInvite(value) {
     const wait = inviteWait;
@@ -886,9 +1011,11 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     visitSite();
   };
   function visitSite() {
+    callBtnClickSeq++;
     returnTo = state.current;
     state.fresh.firstVisit = !state.hasRooms;
     state.opened = state.touched = false;
+    meetingUI?.collapseForHome?.();
     select(state.fresh);
   }
   function backFromRoom() {
@@ -1029,9 +1156,10 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const removed = state.removed && r === state.fresh && start && !list.open;
     interruption.hidden = !removed && !(state.enter && state.from.task && start);
     if (removed && state.removed.parentNode !== interruption) interruption.append(state.removed, setup);
+    const meetingCoversBlank = meetingInCall && !meetingCollapsed && (!meetingActiveRoomId || meetingActiveRoomId === r.id);
     blank = state.mode === "ready" && !front && !root.classList.contains("reserve") && !state.touched &&
       (state.hasRooms || startOnSite) && !state.enter && !state.joining && !state.pair &&
-      !meetingInCall && writable(r) && interruption.hidden && start && waiting(r);
+      !meetingCoversBlank && writable(r) && interruption.hidden && start && waiting(r);
     conversation.classList.toggle("blank", blank);
     blankTitle.hidden = !blank;
     pane.hidden = !interruption.hidden || front || blank;
@@ -1324,7 +1452,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         r.item.append(r.row, del);
       }
       const name = roomName(r, w);
-      const last = r.unsent.at(-1)?.shown_body || listText(r.lastVisible);
+      const last = r.unsent.at(-1)?.shown_body || listText(r.lastVisible, w);
       const link = early(r) ? w.linkWaits : "";
       const hint = ended(r) ? r.channel.over.text || w.ended : link || (last !== name ? last : "");
       r.row.toggleAttribute("aria-current", state.current === r);
@@ -2255,6 +2383,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function deleted(cid) {
     if (!cid) return;
     meetingRooms.delete(cid);
+    meetingAuthoritative.delete(cid);
     meetingEventBuffer.delete(cid);
     meetingUI?.setChannelMeeting(cid, null);
     const ms = meetingUI?.getState?.();
@@ -2760,6 +2889,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       case "ChatDeleted": deleted(x); break;
       case "ChannelMeeting":
         if (x) {
+          meetingAuthoritative.add(x);
           if (y && y.call_id) meetingRooms.set(x, y);
           else meetingRooms.delete(x);
           updateCallButton(state.mode === "ready" && !front && !state.enter);
@@ -2938,7 +3068,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     rowClick = setTimeout(releaseRows, 500);
   };
 
-  function newChat() { state.touched = false; select(state.fresh); }
+  function newChat() { meetingUI?.collapseStage?.(); state.touched = false; select(state.fresh); }
   byId("list-new").onclick = newChat;
   byId("app-me").onclick = quickProfile;
   byId("profile").onclick = () => profile();

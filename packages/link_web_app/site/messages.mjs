@@ -1,5 +1,6 @@
 import { avatar as makeAvatar, avatarFor, icon, robot } from "./avatar.mjs";
 import { inline, markdown } from "./markdown.mjs";
+import { meetingEventText } from "./rooms.mjs";
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -443,7 +444,7 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
       const node = slot(row, style, event(m) ? "msg-note" : m.agent ? "msg-agent" : "msg-human");
       if (arrivals.has(key)) node.classList.add("msg-new");
       if (event(m)) {
-        node.textContent = m.note?.text || m.shown_body || "";
+        node.textContent = meetingEventText(m, w) || m.note?.text || m.shown_body || "";
         return node;
       }
       const author = m.author || (m.mine || pending ? state.me : state.peer);

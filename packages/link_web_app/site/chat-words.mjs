@@ -237,6 +237,11 @@ export function chatWords(lang) {
     forget: tr("不再问了", "不再問了", "Stop checking", "確認をやめる", "확인 그만하기"),
     deleteMsg: tr("删除", "刪除", "Delete", "削除", "삭제"),
     retryLink: tr("请让对方再发一个链接。", "請對方再傳一個連結。", "Ask for another link.", "相手に新しいリンクを送ってもらってください。", "새 링크를 보내 달라고 하세요."),
+    callStarted: tr("发起了通话", "發起了通話", "Started a call", "通話を開始しました", "통화를 시작했어요"),
+    callEnded: tr("通话已结束", "通話已結束", "Call ended", "通話が終了しました", "통화가 종료됐어요"),
+    callEndedMin: tr("通话已结束，历时 {} 分钟", "通話已結束，歷時 {} 分鐘", "Call ended ({} min)", "通話が終了しました（{} 分）", "통화가 종료됐어요 ({}분)"),
+    callEndedSec: tr("通话已结束，历时 {} 秒", "通話已結束，歷時 {} 秒", "Call ended ({} sec)", "通話が終了しました（{} 秒）", "통화가 종료됐어요 ({}초)"),
+    callMinutesReq: tr("请求生成阶段纪要", "請求生成階段紀要", "Requested meeting notes", "議事録の作成をリクエストしました", "회의록 작성을 요청했어요"),
   };
 }
 

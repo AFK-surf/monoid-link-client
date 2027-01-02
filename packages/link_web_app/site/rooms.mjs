@@ -172,10 +172,44 @@ export function peerName(r, w) {
   return r.channel?.peer_display_name || r.channel?.people?.find(p => !p.me && p.here)?.name || w.peer;
 }
 
+const CALL_STARTED_RE = /^(?:发起了通话|發起了通話|Started a call|通話を開始しました|통화를 시작했어요)$/;
+const CALL_ENDED_RE = /^(?:通话已结束|通話已結束|Call ended|通話が終了しました|통화가 종료됐어요)$/;
+const CALL_ENDED_MIN_RE = /^(?:通话已结束，历时 (\d+) 分钟|通話已結束，歷時 (\d+) 分鐘|Call ended \((\d+) min\)|通話が終了しました（(\d+) 分）|통화가 종료됐어요 \((\d+)분\))$/;
+const CALL_ENDED_SEC_RE = /^(?:通话已结束，历时 (\d+) 秒|通話已結束，歷時 (\d+) 秒|Call ended \((\d+) sec\)|通話が終了しました（(\d+) 秒）|통화가 종료됐어요 \((\d+)초\))$/;
+const CALL_MINUTES_RE = /^(?:请求生成阶段纪要|請求生成階段紀要|Requested meeting notes|議事録の作成をリクエストしました|회의록 작성을 요청했어요)$/;
+
+export function meetingEventText(m, w) {
+  if (!m || !w?.callStarted) return "";
+  if (m.meeting?.kind) {
+    const dur = Math.max(0, Math.floor(Number(m.meeting.duration_sec) || 0));
+    if (m.meeting.kind === "started") return w.callStarted;
+    if (m.meeting.kind === "ended") {
+      if (dur >= 60) return w.callEndedMin.replace("{}", String(Math.floor(dur / 60)));
+      if (dur > 0) return w.callEndedSec.replace("{}", String(dur));
+      return w.callEnded;
+    }
+    if (m.meeting.kind === "minutes_request") return w.callMinutesReq;
+  }
+  const raw = String(m.note?.text || m.shown_body || "").trim();
+  if (!raw) return "";
+  const isMeetingLike = m.speaker_role === "SystemNote" || m.note?.t !== "Said";
+  if (!isMeetingLike) return "";
+  if (CALL_STARTED_RE.test(raw)) return w.callStarted;
+  if (CALL_ENDED_RE.test(raw)) return w.callEnded;
+  const minMatch = raw.match(CALL_ENDED_MIN_RE);
+  if (minMatch) return w.callEndedMin.replace("{}", minMatch[1] || minMatch[2] || minMatch[3] || minMatch[4] || minMatch[5]);
+  const secMatch = raw.match(CALL_ENDED_SEC_RE);
+  if (secMatch) return w.callEndedSec.replace("{}", secMatch[1] || secMatch[2] || secMatch[3] || secMatch[4] || secMatch[5]);
+  if (CALL_MINUTES_RE.test(raw)) return w.callMinutesReq;
+  return "";
+}
+
 // Corrected rows arrive as new objects. Reopening the list or changing an
 // online dot should not parse unchanged replies again.
 const previews = new WeakMap();
-export function listText(m) {
+export function listText(m, w) {
+  const localized = meetingEventText(m, w);
+  if (localized) return localized;
   if (!m?.agent || !said(m) || !m.shown_body) return m?.shown_body;
   if (!previews.has(m)) previews.set(m, replyPreview(m.shown_body));
   return previews.get(m);

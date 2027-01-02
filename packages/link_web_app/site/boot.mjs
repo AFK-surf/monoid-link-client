@@ -83,7 +83,7 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   // A network error should leave a draft editable. While opening an invitation
   // or handling an unreadable store, never expose a different room underneath.
   function panel(mode, title = "", body = "") {
-    const block = mode !== "" && (mode !== "retry" || joining || !!pairs);
+    const block = mode !== "" && (mode !== "retry" || joining || !!pairs || !!pendingCall);
     app.toggleAttribute("inert", block || locked);
     document.documentElement.classList.remove("joining");
     boot.hidden = !mode || locked;
@@ -375,7 +375,7 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   }
 
   function waiting() {
-    if (joining || pairs) panel("opening", shell.openingLink);
+    if (joining || pairs || pendingCall) panel("opening", shell.openingLink);
     else panel("");
   }
 
