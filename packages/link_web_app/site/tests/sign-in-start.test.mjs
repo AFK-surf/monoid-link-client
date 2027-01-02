@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { browser, waitFor } from "./chrome.mjs";
+import { browser, readDep, readJsx, rewriteImports, waitFor } from "./chrome.mjs";
 import { channel } from "./chat-harness.mjs";
 
 const source = name => readFile(new URL("../" + name, import.meta.url), "utf8");
@@ -63,6 +63,7 @@ async function start(t, { fail = [], status = 503, hold, expected = reply, navig
         (() => {
           const pickShellLang = () => "en";
           const pairingInApp = () => false, detectOpenedInSafari = () => false;
+          const readLayoutHint = () => null, placeReturning = () => {}, fillSiteFooter = () => {}, releaseReturningControls = () => {};
           document.currentScript.dataset.early = JSON.stringify({ en: ["en", "Opening", "Error", "Retry"] });
           ${early}
         })()`);
@@ -105,9 +106,22 @@ async function start(t, { fail = [], status = 503, hold, expected = reply, navig
           close() {}
         };
       }`);
+    if (path.startsWith("/@deps/") && path.endsWith(".mjs")) {
+      const content = await readDep(path);
+      if (content === null) return res.writeHead(404).end();
+      res.setHeader("Content-Type", "text/javascript");
+      return res.end(content);
+    }
+    if (/^\/[a-z\d-]+\.jsx$/.test(path)) {
+      const content = await readJsx(path.slice(1)).catch(() => null);
+      if (content === null) return res.writeHead(404).end();
+      res.setHeader("Content-Type", "text/javascript");
+      return res.end(content);
+    }
     if (/^\/[a-z-]+\.(mjs|css)$/.test(path)) {
       res.setHeader("Content-Type", path.endsWith("css") ? "text/css" : "text/javascript");
-      return res.end(await source(path.slice(1)));
+      const content = await source(path.slice(1));
+      return res.end(path.endsWith("mjs") ? rewriteImports(content) : content);
     }
     res.writeHead(404).end();
   });

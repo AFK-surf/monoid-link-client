@@ -467,11 +467,12 @@ test("R4: startOnSite skips home flash for #call=, LocalChatsCleared resets meet
 
 test("R5: meeting avatars unify via resolveAvatarIdx across stage and PiP", () => {
   const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
-  assert.match(chatSrc, /function resolveMeetingAvatarIdx\(/);
-  assert.match(chatSrc, /resolveAvatarIdx:\s*resolveMeetingAvatarIdx/);
-  assert.match(chatSrc, /return peerAvatar\(r\)/);
-
   const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
+  assert.match(meetingSrc, /export function resolveMeetingAvatarIdx\(/);
+  assert.match(meetingSrc, /resolveAvatarIdx:/);
+  assert.match(meetingSrc, /return peerAvatarFn\(currentRoom\)/);
+  assert.match(chatSrc, /mountMeetingBridge\(/);
+
   assert.match(meetingSrc, /function stableAvatarIdx\(/);
   assert.match(meetingSrc, /function avatarIdxFor\(/);
   assert.doesNotMatch(meetingSrc, /pid\.split\(""\)\.reduce/);
@@ -5551,7 +5552,7 @@ test("M-P1-13: rollbackSenderFailure emits updated media_state after failed repl
 test("M-P2-3: rooms.mjs localizes meeting lifecycle events across all 5 languages", async () => {
   const { listText, meetingEventText } = await import("./rooms.mjs");
   const { chatWords } = await import("./chat-words.mjs");
-  const messagesSrc = fs.readFileSync(new URL("./messages.mjs", import.meta.url), "utf8");
+  const messagesSrc = fs.readFileSync(new URL("./messages-view.jsx", import.meta.url), "utf8");
   assert.match(messagesSrc, /meetingEventText/);
 
   const startedMsg = { text: "发起了通话", speaker_role: "SystemNote", meeting: { kind: "started", duration_sec: 0 } };

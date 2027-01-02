@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chatWords } from "../chat-words.mjs";
-import { uiBrowser } from "./chrome.mjs";
+import { uiBrowser, waitFor } from "./chrome.mjs";
 
 // Run in the existing chat shell. Only the command and QR callbacks are fakes.
 async function mount() {
@@ -272,6 +272,7 @@ test("phone instructions fit in both themes without any pairing download", { tim
       chat.ready();
       document.getElementById("more").click();
     } void 0`);
+    await read('new Promise((yes, no) => { let n = 0; const tick = () => document.getElementById("menu-pair") ? yes() : ++n > 200 ? no(new Error("Timed out waiting for #menu-pair")) : setTimeout(tick, 10); tick(); })');
     const words = chatWords(lang);
     assert.equal(await read('document.getElementById("menu-pair").textContent'), words.fromComputer);
     await read('document.getElementById("menu-pair").click()');
@@ -586,6 +587,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await run(`(${chatPage})(false)`);
   await run('say("SignIn", "In", "", false); chat.ready()');
   await tap("#more");
+  await waitFor(read, "#chat-dialog[open]");
   assert(await read('document.getElementById("menu-pair").disabled'));
   await key("Escape", 27);
   const bottom = await read('document.getElementById("ime").getBoundingClientRect().bottom');
@@ -598,6 +600,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await key("Escape", 27);
   assert(!await active());
   await tap("#more");
+  await waitFor(read, "#menu-pair");
   await tap("#menu-pair");
   assert.deepEqual(await sent(), ["PairShow"]);
   await emit("Joining");
@@ -670,6 +673,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await run('chat.ready()');
   assert.equal(await read('document.getElementById("ime").getBoundingClientRect().bottom'), initial);
   await tap("#more");
+  await waitFor(read, "#menu-pair");
   await tap("#menu-pair");
   await wait('sheet.innerText.includes("monoid.link")');
   assert.equal(await read('document.getElementById("dialog-title").textContent'), "在手机上接着聊");
@@ -736,6 +740,7 @@ test("unsigned-in guests never see sync entries and /pair asks them to sign in",
   await read(`(${chatPage})(false)`);
   await read('say("SignIn", "Out", "", false); say("Pair", "Off"); chat.ready()');
   await tap("#more");
+  await waitFor(read, "#chat-dialog[open]");
   assert(await read('document.getElementById("menu-pair").hidden'));
   await tap("#menu-me");
   assert(await read('document.getElementById("account-pair").hidden'));
@@ -752,4 +757,141 @@ test("unsigned-in guests never see sync entries and /pair asks them to sign in",
   await read('chat.beginPair({ t: "PairShow", a: [] })');
   await tap("#dialog-body button.primary");
   assert.deepEqual(await read('sent.filter(c => c.t === "SignIn").map(c => c.t)'), ["SignIn"]);
+});
+
+test("both pairing core and sheets.mjs returning 404 still protect an unsent draft", async t => {
+  const { open, read, tap, type, frame } = await uiBrowser(t);
+  await open(1280);
+  await read(`(${chatPage})(false, { sheets: "/missing-sheets.mjs" }, async () => { throw new Response(null, {status: 404}); })`);
+  await read('say("SignIn", "In", "", false); say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await frame();
+  await tap("#rooms button");
+  await tap("#ime");
+  await type("Keep this draft");
+  await tap("#list-new");
+  await read('chat.beginPair({ t: "PairShow", a: [] }, true)');
+  await frame();
+  assert.equal(await read("location.pathname"), "/");
+  assert.match(await read("sheet.innerText"), /没发/);
+  assert.equal(await read("document.activeElement.textContent"), "取消");
+  await tap("#dialog-body button");
+  assert.equal(await read("sheet.open"), false);
+  await tap("#rooms button");
+  assert.equal(await read("document.getElementById('ime').value"), "Keep this draft");
+  // Also clicking #more while dialog is closed when sheets.mjs is 404 must open the dialog and protect the draft.
+  await tap("#more");
+  await waitFor(read, "#chat-dialog[open] #dialog-body button");
+  assert.equal(await read("sheet.open"), true);
+  assert.match(await read("sheet.innerText"), /没发|未保存/);
+  await tap("#dialog-body button");
+  assert.equal(await read("sheet.open"), false);
+  assert.equal(await read("document.getElementById('ime').value"), "Keep this draft");
+});
+
+test("sheets.mjs first failure retries cleanly for openAiSheet, openDevices, and clears commaBack", async t => {
+  // 1. openAiSheet: offers Retry + copyLocal, then retries and loads comma sheet
+  {
+    const { open, read, tap, frame, cdp, events } = await uiBrowser(t);
+    await open(1280);
+    await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/sheets.mjs*" }] });
+    let failed = false;
+    events.on("Fetch.requestPaused", async ({ requestId, request }) => {
+      if (!failed && !request.url.includes("?retry=")) {
+        failed = true;
+        await cdp("Fetch.failRequest", { requestId, errorReason: "Failed" });
+      } else {
+        await cdp("Fetch.continueRequest", { requestId });
+      }
+    });
+    await read(`(${chatPage})(false, { comma: "/comma.mjs" })`);
+    await read('say("SignIn", "In", "", false); say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+    await frame();
+    await tap("#rooms button");
+    await tap("#copy-ai");
+    await read('new Promise((y, n) => { let i = 0; const f = () => sheet.open ? y() : ++i > 200 ? n(Error("no error dialog")) : setTimeout(f, 10); f(); })');
+    const btns = await read('[...sheet.querySelectorAll("#dialog-body button")].map(b => b.textContent)');
+    assert.deepEqual(btns, ["重试", chatWords("zh").copyLocal]);
+    await tap("#dialog-body button.primary");
+    await read('new Promise((y, n) => { let i = 0; const f = () => sheet.classList.contains("picker") ? y() : ++i > 200 ? n(Error("no picker after retry")) : setTimeout(f, 10); f(); })');
+    assert(failed);
+  }
+  // 2. openDevices: preserves edited name across sheets.mjs failure + retry
+  {
+    const { open, read, tap, frame, cdp, events } = await uiBrowser(t);
+    await open(1280);
+    await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/sheets.mjs*" }] });
+    let failed = false;
+    events.on("Fetch.requestPaused", async ({ requestId, request }) => {
+      if (!failed && !request.url.includes("?retry=")) {
+        failed = true;
+        await cdp("Fetch.failRequest", { requestId, errorReason: "Failed" });
+      } else {
+        await cdp("Fetch.continueRequest", { requestId });
+      }
+    });
+    await read(`(${chatPage})(false)`);
+    await read(`say("SignIn", "In", "", false); say("Pair", "Off");
+      say("Devices", [
+        { id: "here", name: "Mac", this: true, kind: "Computer", state: "In", added_at_ms: "1000" },
+        { id: "other", name: "Phone", this: false, kind: "Phone", state: "In", added_at_ms: "2000" },
+      ]);
+      chat.ready()`);
+    await tap("#app-me");
+    await tap("#account-privacy");
+    await read('document.querySelector("#dialog-body input").value = "Edited Name"');
+    await read('document.getElementById("open-devices").scrollIntoView({ block: "center" })');
+    await tap("#open-devices");
+    await read('new Promise((y, n) => { let i = 0; const f = () => sheet.querySelector("#dialog-body button.primary") ? y() : ++i > 200 ? n(Error("no retry button")) : setTimeout(f, 10); f(); })');
+    assert(failed);
+    await tap("#dialog-body button.primary");
+    await read('new Promise((y, n) => { let i = 0; const f = () => document.querySelector(".device-rows") ? y() : ++i > 200 ? n(Error("no device rows")) : setTimeout(f, 10); f(); })');
+    await frame();
+    await tap(".device-back");
+    await read('new Promise((y, n) => { let i = 0; const f = () => document.querySelector("#dialog-body input") ? y() : ++i > 200 ? n(Error("no account input")) : setTimeout(f, 10); f(); })');
+    assert.equal(await read('document.querySelector("#dialog-body input").value'), "Edited Name");
+  }
+  // 3. handleCommaCallback: resolves null and clears commaBack (no modal loop)
+  {
+    const { open, read, frame, cdp, events } = await uiBrowser(t);
+    await open(1280);
+    await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/sheets.mjs*" }] });
+    let count = 0;
+    events.on("Fetch.requestPaused", async ({ requestId }) => {
+      count++;
+      await cdp("Fetch.failRequest", { requestId, errorReason: "Failed" });
+    });
+    await read(`(${chatPage})(false, { comma: "/comma.mjs" })`);
+    await read('say("SignIn", "In", "", false); say("Pair", "Off"); chat.ready()');
+    const out = await read('chat.handleCommaCallback("code=abc&state=xyz")');
+    assert.equal(out, null);
+    assert.equal(await read("sheet.open"), false);
+    const before = count;
+    await read('document.getElementById("app-me").click()');
+    await read('new Promise((y, n) => { let i = 0; const f = () => sheet.open ? y() : ++i > 200 ? n(Error("no profile")) : setTimeout(f, 10); f(); })');
+    await read('document.getElementById("dialog-close").click()');
+    await frame();
+    assert.equal(count, before, "commaBack must not loop after closePanel()");
+  }
+});
+
+test("switching rooms while sheets.mjs is loading cancels the stale menu click", async t => {
+  const { open, read, tap, frame, cdp, events } = await uiBrowser(t);
+  await open(1280);
+  await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/sheets.mjs*" }] });
+  let release;
+  const paused = new Promise(resolve => { release = resolve; });
+  events.on("Fetch.requestPaused", async ({ requestId }) => {
+    await paused;
+    await cdp("Fetch.continueRequest", { requestId });
+  });
+  await read(`(${chatPage})(false)`);
+  await read('say("SignIn", "In", "", false); say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await frame();
+  await tap("#rooms button");
+  await read('document.getElementById("more").click()');
+  await tap("#list-new");
+  release();
+  await frame();
+  await read('new Promise(r => setTimeout(r, 100))');
+  assert.equal(await read("sheet.open"), false, "stale menu click must be canceled after switching rooms");
 });

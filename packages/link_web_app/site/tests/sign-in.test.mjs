@@ -278,16 +278,18 @@ function delayPairStyle(run) {
       else append(link);
     }`);
 }
+const waitLoadStyle = read => read('new Promise((yes, no) => { let n = 0; const tick = () => window.loadStyle ? yes() : ++n > 200 ? no(new Error("Timed out waiting for loadStyle")) : setTimeout(tick, 10); tick(); }).then(() => window.loadStyle())');
 
 test("Escape cannot stop a question while its stylesheet is still loading", async t => {
   const { mount, run, emit, read, key, frame, commands, visible } = await chat(t);
   await mount({ home: true });
   await delayPairStyle(run);
   await emit("Pair", "Ask", "007 320", true);
+  await waitFor(read, "#chat-dialog[open]");
   assert(!await visible("#pair-check"));
   await key("Escape", 27);
   assert.deepEqual(await commands("PairStop"), []);
-  await read("loadStyle()");
+  await waitLoadStyle(read);
   await waitFor(read, "#chat-dialog[open] #pair-check strong");
   await frame();
   await key("Escape", 27);
@@ -299,9 +301,10 @@ test("a backdrop press on the placeholder cannot stop the loaded question", asyn
   await mount({ home: true });
   await delayPairStyle(run);
   await emit("Pair", "Ask", "007 320", true);
+  await waitFor(read, "#chat-dialog[open]");
   const outside = type => cdp("Input.dispatchMouseEvent", { type, x: 8, y: 8, button: "left", clickCount: 1 });
   await outside("mousePressed");
-  await read("loadStyle()");
+  await waitLoadStyle(read);
   await waitFor(read, "#pair-check strong");
   await frame();
   await outside("mouseReleased");
@@ -315,7 +318,7 @@ test("a backdrop press on the placeholder cannot stop the loaded question", asyn
   await delayPairStyle(run);
   await emit("Pair", "Ask", "123 456", true);
   await tap("#dialog-close");
-  await run("loadStyle()");
+  await waitLoadStyle(read);
   assert(!await read('document.querySelector("#chat-dialog").open'));
   assert.deepEqual(await commands("PairStop"), [[]]);
 });
@@ -337,11 +340,12 @@ for (const sheet of ["SignIn", "Code", "Failed"]) {
         await emit("SignIn", "Rings", "", false);
         await emit("Pair", sheet, sheet === "Code" ? "sample" : "SaidNo");
       }
+      await waitFor(read, "#chat-dialog[open]");
       const { left, x, y } = await read(`(() => {
         const r = document.getElementById("dialog-close").getBoundingClientRect();
         return { left: r.left, x: r.left + r.width / 2, y: r.top + r.height / 2 };
       })()`);
-      await read("loadStyle()");
+      await waitLoadStyle(read);
       await waitFor(read, "#dialog-body > .primary");
       await frame();
       const context = JSON.stringify({ width, height, x, y });

@@ -17,10 +17,10 @@ function add(parent, tag, text) {
   return child;
 }
 
-const bare = /https?:\/\/[^\s<>"`]+/gi;
-const rich = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|!?\[([^[\]\n]+)\]\(([^()\n]+)\)|https?:\/\/[^\s<>"`]+/gi;
+export const bare = /https?:\/\/[^\s<>"`]+/gi;
+export const rich = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|!?\[([^[\]\n]+)\]\(([^()\n]+)\)|https?:\/\/[^\s<>"`]+/gi;
 
-function bareAddress(token) {
+export function bareAddress(token) {
   let end = token.length;
   while (end && ".,!?:;，。！、？：；）)]".includes(token[end - 1])) end--;
   return token.slice(0, end);
@@ -51,17 +51,17 @@ export function inline(parent, text, markdown = false) {
   if (at < text.length) parent.append(text.slice(at));
 }
 
-function cells(line) {
+export function cells(line) {
   return line.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
 }
 
-function tableRule(header, rule) {
+export function tableRule(header, rule) {
   if (!header.includes("|") || !rule?.includes("|")) return;
   const parts = cells(rule);
   if (parts.every(cell => /^:?-{3,}:?$/.test(cell))) return parts;
 }
 
-function alignment(rule) {
+export function alignment(rule) {
   if (rule.startsWith(":")) return rule.endsWith(":") ? "center" : "left";
   return rule.endsWith(":") ? "right" : "";
 }

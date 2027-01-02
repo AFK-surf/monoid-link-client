@@ -718,7 +718,7 @@ for (const lang of locales) for (const width of [320, 390, 1280]) {
 for (const lang of locales) {
   pageTest("the very first frame speaks " + lang + " and the editor stays under a finger as the chat loads", async t => {
     const { cdp, open, read, tap, mount, ready } = await holdHome(t);
-    const copy = siteWords(lang), language = shellWords[lang].htmlLang;
+    const copy = siteWords(lang), chatCopy = chatWords(lang), language = shellWords[lang].htmlLang;
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: language });
     await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
@@ -738,8 +738,11 @@ for (const lang of locales) {
     ` });
     await open(lang === "ja" ? 320 : 390, "/", 3);
     const words = `[document.documentElement.lang, ...[...document.querySelectorAll("#hero h1, #hero p")]
-      .map(e => e.checkVisibility() && e.textContent)]`;
-    assert.deepEqual(await read(words), [language, copy.title, copy.lead]);
+      .map(e => e.checkVisibility() && e.textContent),
+      document.getElementById("site-privacy").textContent,
+      document.getElementById("source").textContent]`;
+    assert.deepEqual(await read(words), [language, copy.title, copy.lead, chatCopy.privacy, copy.source]);
+    assert.equal(await read('document.getElementById("site").inert'), true);
     assert.equal(await read('performance.getEntriesByName("composer-mounted").length'), 0);
     const positions = `[...document.querySelectorAll("#site-app, #home-invite, #home-ai, #ime, #send")]
       .map(n => [n.id, n.getBoundingClientRect().toJSON()])`;
@@ -748,9 +751,10 @@ for (const lang of locales) {
     await tap("#ime", async () => {
       await mount();
       assert.deepEqual(await read(positions), initial);
+      assert.equal(await read('document.getElementById("site").inert'), false);
       await ready();
       assert.deepEqual(await read(positions), initial);
-      assert.deepEqual(await read(words), [language, copy.title, copy.lead]);
+      assert.deepEqual(await read(words), [language, copy.title, copy.lead, chatCopy.privacy, copy.source]);
       assert.deepEqual(await read("first"), [await read('performance.getEntriesByName("first-contentful-paint")[0].startTime')]);
     }, undefined, true);
     assert.equal(await read("document.activeElement.id"), "ime");
@@ -2047,8 +2051,9 @@ for (const [page, route, width, retry] of [
     const pairing = ["pair.css", "link_web_qr.wasm"].map(name => asset(html, name));
     const pair = asset(html, "link_web_pair.wasm");
     const devices = ["devices.mjs", "devices.css"].map(name => asset(html, name));
+    const sheetsAsset = asset(html, "sheets.mjs");
     const sizes = new Map();
-    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing, pair, ...devices]) {
+    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing, pair, ...devices, sheetsAsset]) {
       const encoded = file(url + ".br");
       assert(brotliDecompressSync(encoded).equals(file(url)), "Stale compressed file for " + url);
       sizes.set(url, encoded.length);
@@ -2066,7 +2071,7 @@ for (const [page, route, width, retry] of [
       assert(!file(script).includes(core), "Core updates must not invalidate " + script);
       assert(!file(script).includes(".privateDraft"), "Private draft switching must stay out of " + script);
       const bytes = shared + sizes.get(script) + largest;
-      const idle = sizes.get(dialogs[i]) + sizes.get(pairing[0]) + sizes.get(pairing[1]);
+      const idle = sizes.get(dialogs[i]) + sizes.get(pairing[0]) + sizes.get(pairing[1]) + sizes.get(sheetsAsset);
       t.diagnostic(script + " with page, styles, icon, largest avatar and core: " + bytes + " bytes, plus " + idle +
         " idle, total " + (bytes + idle) + " bytes (Brotli)");
       const sync = bytes + sizes.get(pair);
@@ -2132,7 +2137,7 @@ for (const [page, route, width, retry] of [
 
     // The idle callback may prepare the dialog but never the second core.
     if (width === 1280) {
-      const files = [dialogs[modules.indexOf(loaded[0])], ...pairing];
+      const files = [dialogs[modules.indexOf(loaded[0])], ...pairing, sheetsAsset];
       await read(`new Promise(resolve => {
         const check = () => window.idlePair ? resolve() : requestAnimationFrame(check);
         check();
@@ -3001,6 +3006,144 @@ pageTest("a second device waits for the invitation and an idle turn before loadi
   assert.deepEqual(requests, ["core", "GET", "PUT"]);
   await read("new Promise(resolve => setTimeout(resolve, 2100))");
   assert.equal(await read("idle.length"), 0, "an uncached sync needs no speculative QR download");
+});
+
+pageTest("a returning user sees the blank app shell on frame 0 with zero jump or landing flash", async t => {
+  const sample = (read) => read(`(() => {
+    const ime = document.getElementById("ime").getBoundingClientRect();
+    const list = document.getElementById("chat-list");
+    const listRect = list.getBoundingClientRect();
+    const title = document.getElementById("blank-title");
+    const listTitle = document.getElementById("list-title");
+    return {
+      bg: getComputedStyle(document.body).backgroundColor,
+      listVisible: list.checkVisibility({ visibilityProperty: true }),
+      listWidth: listRect.width,
+      listTitleX: listTitle.getBoundingClientRect().x,
+      listBrandHidden: document.getElementById("list-brand").hidden,
+      inert: ["chat-bar", "home-actions", "chat-list"].map(id => document.getElementById(id).inert),
+      imeInert: document.getElementById("ime").inert,
+      ime: { x: ime.x, y: ime.y, width: ime.width, height: ime.height },
+      blankTitle: title.textContent,
+      blankTitleVisible: title.checkVisibility({ visibilityProperty: true }),
+      htmlClasses: document.documentElement.className,
+      uncovered: [...window.uncovered],
+    };
+  })()`);
+  for (const [width, height, collapsed] of [[1280, 820, 0], [1280, 820, 1], [390, 844, 0]]) {
+    const { cdp, open, read, frame, mount, ready } = await holdHome(t);
+    await open(width, "/blank");
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 1 });
+    await read(`(async () => {
+      const store = await import("/store.mjs");
+      const db = await store.openStoreDb(indexedDB);
+      await store.claimOwner(db, "sample");
+      const text = JSON.stringify({ v: 3, user_id: "reader", session_token: "offline",
+        session_expires_at_ms: Date.now() + 86400000, channels: [{ channel_id: "a", peer_user_id: "peer",
+          peer_name: "Maya", peer_account_type: "guest" }], messages_kept: 0 });
+      const saved = await store.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[0, { text, count: 0, parts: [] }]]);
+      db.close();
+      if (!saved.ok) throw Error("Could not save the test state");
+      localStorage.setItem("ml_web_layout", JSON.stringify({ hasRooms: 1, collapsed: ${collapsed} }));
+    })()`);
+    await watchSite(cdp);
+    await open(width);
+    await frame();
+    const first = await sample(read);
+    await mount();
+    await frame();
+    const mounted = await sample(read);
+    await ready();
+    await frame();
+    const settled = await sample(read);
+    t.diagnostic(JSON.stringify({ width, height, collapsed, first, mounted, settled }));
+    assert.deepEqual(first.uncovered, [], `${width} c=${collapsed}: frame 0 uncovered site`);
+    assert.deepEqual(mounted.uncovered, [], `${width} c=${collapsed}: mounted uncovered site`);
+    assert.deepEqual(settled.uncovered, [], `${width} c=${collapsed}: settled uncovered site`);
+    assert.equal(settled.bg, first.bg, `${width} c=${collapsed}: background changed`);
+    assert.equal(mounted.bg, first.bg, `${width} c=${collapsed}: mounted background changed`);
+    const expectSidebar = width >= 768 && !collapsed;
+    assert.equal(first.listVisible, expectSidebar, `${width} c=${collapsed}: frame 0 sidebar visibility`);
+    assert.equal(settled.listVisible, expectSidebar, `${width} c=${collapsed}: settled sidebar visibility`);
+    if (expectSidebar) {
+      assert(Math.abs(first.listWidth - 280) <= 1, `${width}: frame 0 sidebar width ${first.listWidth}`);
+      assert(Math.abs(settled.listWidth - first.listWidth) <= 1, `${width}: sidebar width jumped ${first.listWidth} -> ${settled.listWidth}`);
+      assert.equal(first.listBrandHidden, false, `${width}: frame 0 list-brand must be visible`);
+      assert(Math.abs(settled.listTitleX - first.listTitleX) <= 1,
+        `${width}: #list-title.x jumped ${first.listTitleX} -> ${settled.listTitleX}`);
+    }
+    assert.deepEqual(first.inert, [true, true, true], `${width} c=${collapsed}: returning controls must be inert before ready`);
+    assert.equal(first.imeInert, false, `${width} c=${collapsed}: #ime must stay editable`);
+    assert.deepEqual(settled.inert, [false, false, false], `${width} c=${collapsed}: controls must be released on ready`);
+    assert(first.blankTitleVisible && settled.blankTitleVisible, `${width} c=${collapsed}: blank title visible`);
+    assert.equal(settled.blankTitle, first.blankTitle, `${width} c=${collapsed}: blank title changed`);
+    for (const [label, snap] of [["mounted", mounted], ["settled", settled]]) {
+      for (const k of ["x", "y", "width"]) {
+        assert(Math.abs(snap.ime[k] - first.ime[k]) <= 1,
+          `${width} c=${collapsed} ${label}: #ime.${k} jumped ${first.ime[k]} -> ${snap.ime[k]}`);
+      }
+    }
+  }
+});
+
+pageTest("an empty database with 0 rooms reserves the landing composer instead of dropping to the bottom", async t => {
+  const { cdp, open, read, frame, mount, ready } = await holdHome(t);
+  await open(390, "/blank");
+  await read(`(async () => {
+    const store = await import("/store.mjs");
+    const db = await store.openStoreDb(indexedDB);
+    await store.claimOwner(db, "sample");
+    db.close();
+  })()`);
+  await watchSite(cdp);
+  await open(390);
+  await frame();
+  const before = await read('document.getElementById("ime").getBoundingClientRect().toJSON()');
+  const reserve = await read('document.getElementById("app").classList.contains("reserve")');
+  assert.equal(reserve, true, "0-room database must reserve landing editor");
+  assert(before.bottom < 700, `composer dropped to bottom: ${JSON.stringify(before)}`);
+  await mount();
+  await frame();
+  await ready();
+  await frame();
+  assert.deepEqual(await read('document.getElementById("app").classList.contains("front")'), true);
+});
+
+pageTest("a returning user typing before mount and before ready keeps draft and stays centered", async t => {
+  for (const stage of ["before-mount", "before-ready"]) {
+    const { cdp, open, read, frame, type, mount, ready } = await holdHome(t);
+    await open(1280, "/blank");
+    await read(`(async () => {
+      const store = await import("/store.mjs");
+      const db = await store.openStoreDb(indexedDB);
+      await store.claimOwner(db, "sample");
+      const text = JSON.stringify({ v: 3, user_id: "reader", session_token: "offline",
+        session_expires_at_ms: Date.now() + 86400000, channels: [{ channel_id: "a", peer_user_id: "peer",
+          peer_name: "Maya", peer_account_type: "guest" }], messages_kept: 0 });
+      const saved = await store.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[0, { text, count: 0, parts: [] }]]);
+      db.close();
+      if (!saved.ok) throw Error("Could not save the test state");
+      localStorage.setItem("ml_web_layout", JSON.stringify({ hasRooms: 1, collapsed: 0 }));
+    })()`);
+    await watchSite(cdp);
+    await open(1280);
+    await frame();
+    if (stage === "before-mount") {
+      await read('document.getElementById("ime").focus()');
+      await type("hello");
+      await mount();
+    } else {
+      await mount();
+      await read('document.getElementById("ime").focus()');
+      await type("hello");
+    }
+    await frame();
+    await ready();
+    await frame();
+    assert.equal(await read('document.getElementById("ime").value'), "hello", `${stage}: draft kept`);
+    assert.equal(await read('document.getElementById("conversation").classList.contains("blank")'), true, `${stage}: stays centered`);
+    assert.deepEqual(await read("uncovered"), [], `${stage}: 0 frames uncovered`);
+  }
 });
 
 describe("Built pages", { concurrency: 2 }, () => {
