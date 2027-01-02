@@ -29,6 +29,8 @@ enum About {
   Here
   /// My other devices, and signing in to have them.
   Devices
+  /// Friends, pending friend requests, and @handle lookup results.
+  Friends
 }
 
 /// The page's data: `told` as the events so far leave it, `shown` as the page reads it.
@@ -118,6 +120,7 @@ fn Page::new(first : model::UiSnapshot, computer_enabled~ : Bool = false, paired
     abouts: [
       (.Me, signals::signal(0)), (.Where, signals::signal(0)), (.Chats, signals::signal(0)), (.Said, signals::signal(0)), (.All, rev),
       (.Sessions, signals::signal(0)), (.Ais, signals::signal(0)), (.Here, signals::signal(0)), (.Devices, signals::signal(0)),
+      (.Friends, signals::signal(0)),
     ],
     appended: signals::ref_new((-1, -1)),
     hold: signals::ref_new(0),
@@ -226,7 +229,8 @@ fn About::same(self : About, was : model::UiSnapshot, now : model::UiSnapshot) -
       signals::same_value(was.rooms_out_of_reach, now.rooms_out_of_reach) && signals::same_value(was.room_doubts, now.room_doubts) &&
       signals::same_value(was.people_doubted, now.people_doubted) && signals::same_value(was.room_tasks, now.room_tasks) &&
       signals::same_value(was.peer_account_types, now.peer_account_types) && signals::same_value(was.unseen, now.unseen) &&
-      signals::same_value(was.active_meetings, now.active_meetings)
+      signals::same_value(was.active_meetings, now.active_meetings) &&
+      signals::same_value(was.chat_types, now.chat_types) && signals::same_value(was.read_seqs, now.read_seqs)
     // (a chat may have thousands: whoever changes one of them makes the list anew, so none is looked through for this)
     .Said => signals::same_ref(was.messages, now.messages) && signals::same_ref(was.messages_before, now.messages_before) &&
       signals::same_ref(was.unsent, now.unsent) && signals::same_value(was.link_from, now.link_from) &&
@@ -242,6 +246,9 @@ fn About::same(self : About, was : model::UiSnapshot, now : model::UiSnapshot) -
     // (`afk_in` goes by `sign_in`)
     .Devices => was.pair == now.pair && was.sign_in == now.sign_in && was.kept_elsewhere == now.kept_elsewhere &&
       signals::same_value(was.devices, now.devices)
+    .Friends => signals::same_value(was.friends, now.friends) &&
+      signals::same_value(was.friend_requests, now.friend_requests) &&
+      signals::same_value(was.lookup_result, now.lookup_result)
   }
 }
 
@@ -374,10 +381,223 @@ struct RoomLook {
   name : String
   line : String
   unseen : Bool
+  /// Derived unread message count (from `read_seqs` when synced, else `1` when `unseen`).
+  unread_count : Int
+  /// Whether this channel is a group chat (`ChatType::Group`).
+  is_group : Bool
+  /// Up to 4 active member display names for group avatar stacks.
+  member_names : Array[String]
   /// The state of the button, separate from its name and any personal text.
   list_state : String
   at_ms : Int64
   over : String
+}
+
+fn is_group_chat(cur : model::UiSnapshot, channel_id : String) -> Bool {
+  model::chat_type_of(cur, channel_id) == model::ChatType::Group
+}
+
+fn active_group_people(ch : model::ChannelRecoverability) -> Array[model::ChatPerson] {
+  let out : Array[model::ChatPerson] = []
+  for p in ch.people {
+    if p.here { out.push(p) }
+  }
+  out
+}
+
+fn group_member_names(ch : model::ChannelRecoverability, most~ : Int = 4) -> Array[String] {
+  let out : Array[String] = []
+  let active = active_group_people(ch)
+  for p in active {
+    if out.length() >= most { break }
+    let nm = p.name.trim().to_string()
+    if nm != "" {
+      out.push(nm)
+    } else if p.me {
+      out.push(say_me())
+    }
+  }
+  if out.length() == 0 {
+    let fallback = ch.channel_name.trim().to_string()
+    if fallback != "" { out.push(fallback) }
+  }
+  out
+}
+
+fn has_read_seq_entry(cur : model::UiSnapshot, channel_id : String) -> Bool {
+  for entry in cur.read_seqs {
+    if entry.0 == channel_id { return true }
+  }
+  false
+}
+
+fn unread_count_for_room(cur : model::UiSnapshot, channel_id : String, fallback_unseen : Bool) -> Int {
+  if cur.is_guest || !has_read_seq_entry(cur, channel_id) {
+    return if fallback_unseen { 1 } else { 0 }
+  }
+  let rseq = model::read_seq_of(cur, channel_id)
+  let mut count = 0
+  for m in cur.messages {
+    if m.channel_id == channel_id && m.row == 0L && m.seq > rseq &&
+      m.speaker_role != model::SpeakerRole::MyHuman &&
+      m.speaker_role != model::SpeakerRole::MyAgent &&
+      m.speaker_role != model::SpeakerRole::SystemNote {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn incoming_request_count(cur : model::UiSnapshot) -> Int {
+  if cur.is_guest { return 0 }
+  let mut n = 0
+  for req in cur.friend_requests {
+    if req.incoming { n = n + 1 }
+  }
+  n
+}
+
+fn total_unread_count(cur : model::UiSnapshot) -> Int {
+  if cur.is_guest { return 0 }
+  let mut total = 0
+  for ch in cur.onboarding.channels {
+    let unseen = model::unseen_in(cur, ch.channel_id) == .Said
+    total = total + unread_count_for_room(cur, ch.channel_id, unseen)
+  }
+  total
+}
+
+fn is_friend_uid(cur : model::UiSnapshot, user_id : String) -> Bool {
+  if user_id == "" { return false }
+  for f in cur.friends {
+    if f.user_id == user_id { return true }
+  }
+  false
+}
+
+fn has_outgoing_request_uid(cur : model::UiSnapshot, user_id : String) -> Bool {
+  if user_id == "" { return false }
+  for req in cur.friend_requests {
+    if !req.incoming && req.user_id == user_id { return true }
+  }
+  false
+}
+
+fn friend_display_label(f : model::FriendPeer) -> String {
+  let dn = f.display_name.trim().to_string()
+  if dn != "" { return dn }
+  let lbl = f.label.trim().to_string()
+  if lbl != "" { return lbl }
+  if f.handle != "" { "@\{f.handle}" } else { f.user_id }
+}
+
+fn friend_name_by_uid(cur : model::UiSnapshot, user_id : String) -> String {
+  for f in cur.friends {
+    if f.user_id == user_id { return friend_display_label(f) }
+  }
+  user_id
+}
+
+fn group_member_name(cur : model::UiSnapshot, channel_id : String, user_id : String) -> String {
+  if model::find_channel(cur, channel_id) is Some(ch) {
+    for p in ch.people {
+      if p.user_id == user_id {
+        let nm = p.name.trim().to_string()
+        if nm != "" { return nm }
+        if p.me { return say_me() }
+      }
+    }
+  }
+  friend_name_by_uid(cur, user_id)
+}
+
+fn latest_room_seq(cur : model::UiSnapshot, channel_id : String) -> Int64 {
+  let mut best = 0L
+  for m in cur.messages {
+    if m.channel_id == channel_id && m.row == 0L && m.seq > best {
+      best = m.seq
+    }
+  }
+  best
+}
+
+/// Apply friend/lookup hydration events that are not covered by `model::after_doubt`.
+fn Page::apply_im_ev(self : Page, ev : model::Ev) -> Bool {
+  match ev {
+    model::Ev::HydrateFriend(peer) => {
+      let next : Array[model::FriendPeer] = []
+      let mut replaced = false
+      for old in self.told.v.friends {
+        if old.user_id == peer.user_id {
+          next.push(peer)
+          replaced = true
+        } else {
+          next.push(old)
+        }
+      }
+      if !replaced { next.push(peer) }
+      // Also clear matching friend request if any.
+      let reqs : Array[model::FriendRequest] = []
+      for r in self.told.v.friend_requests {
+        if r.user_id != peer.user_id { reqs.push(r) }
+      }
+      self.told.v = model::UiSnapshot::{ ..self.told.v, friends: next, friend_requests: reqs }
+      self.say()
+      true
+    }
+    model::Ev::ClearFriendRequests => {
+      if self.told.v.friend_requests.length() > 0 {
+        self.told.v = model::UiSnapshot::{ ..self.told.v, friend_requests: [] }
+        self.say()
+      }
+      true
+    }
+    model::Ev::HydrateFriendRequest(req) => {
+      let next : Array[model::FriendRequest] = []
+      let mut replaced = false
+      for old in self.told.v.friend_requests {
+        if old.request_id == req.request_id {
+          next.push(req)
+          replaced = true
+        } else {
+          next.push(old)
+        }
+      }
+      if !replaced { next.push(req) }
+      self.told.v = model::UiSnapshot::{ ..self.told.v, friend_requests: next }
+      self.say()
+      true
+    }
+    model::Ev::HydrateLookupResult(res) => {
+      self.told.v = model::UiSnapshot::{ ..self.told.v, lookup_result: res }
+      self.say()
+      true
+    }
+    _ => false
+  }
+}
+
+/// Automatically send `Cmd::MarkChannelRead(cid, latest_seq)` when a signed-in user views a room
+/// with unread server seqs. Deduplicated via a local `signals::Ref` so it never loops.
+fn Page::track_read_receipt(self : Page, host : view::View, room_id : () -> String) -> Unit {
+  let last_sent : signals::Ref[(String, Int64)] = signals::ref_new(("", 0L))
+  host.reacts(fn() {
+    let cur = self.about([.Me, .Chats, .Said])
+    let cid = room_id()
+    if cur.is_guest || cid == "" { return ("", 0L) }
+    // Only auto-mark IM rooms or rooms already tracked in server `read_seqs`.
+    if !has_read_seq_entry(cur, cid) && model::chat_type_of(cur, cid) == model::ChatType::Pair {
+      return ("", 0L)
+    }
+    let latest = latest_room_seq(cur, cid)
+    if latest > model::read_seq_of(cur, cid) { (cid, latest) } else { (cid, 0L) }
+  }, fn(pair : (String, Int64)) {
+    let (cid, latest) = pair
+    if cid == "" || latest <= 0L { return () }
+    if last_sent.v.0 == cid && last_sent.v.1 >= latest { return () }
+    last_sent.v = (cid, latest)
+    (self.does.v)(model::Cmd::MarkChannelRead(cid, latest))
+  })
 }
 
 fn shown_room_name(ch : model::ChannelRecoverability) -> String {
@@ -404,6 +624,13 @@ fn is_nameless(ch : model::ChannelRecoverability) -> Bool { model::room_waits(ch
 /// What a chat is called, the same in the list, over its messages and as the window's name: the other by name, and while
 /// that is not known what was said first.
 fn chat_called(cur : model::UiSnapshot, ch : model::ChannelRecoverability, desk~ : Bool = false) -> String {
+  if is_group_chat(cur, ch.channel_id) {
+    let title = ch.channel_name.trim().to_string()
+    if title != "" { return title }
+    let names = group_member_names(ch, most=3)
+    if names.length() > 0 { return names.join("、") }
+    return say_unnamed_group()
+  }
   let first = if is_nameless(ch) { first_words(cur, ch.channel_id, desk~) } else { "" }
   if first != "" { first } else { shown_room_name(ch) }
 }
@@ -426,14 +653,20 @@ fn preview_latest(cur : model::UiSnapshot, id : String, desk : Bool) -> Int64 {
 fn room_preview(cur : model::UiSnapshot, ch : model::ChannelRecoverability, links : Option[LinkFlow], desk~ : Bool = false) -> RoomLook {
   let latest = preview_latest(cur, ch.channel_id, desk)
   let unseen = !(links is Some(flow) && !flow.page.unseen_from_core) && model::unseen_in(cur, ch.channel_id) == .Said
+  let unread_count = unread_count_for_room(cur, ch.channel_id, unseen)
+  let is_group = is_group_chat(cur, ch.channel_id)
+  let member_names = if is_group { group_member_names(ch, most=4) } else { [] }
   let early = model::room_waits(ch) && links is Some(flow) && flow.waiting_for_link(CardOf::Chat(ch.channel_id))
   RoomLook::{
     id: ch.channel_id,
     name: chat_called(cur, ch, desk~),
     // Nobody can read the words yet while the link waits.
     line: if early { invite_not_ready() } else { row_line(cur, ch.channel_id, links~, desk~, at_ms=latest) },
-    unseen,
-    list_state: if early { invite_not_ready() } else if unseen { desk_activity() } else { "" },
+    unseen: unseen || unread_count > 0,
+    unread_count,
+    is_group,
+    member_names,
+    list_state: if early { invite_not_ready() } else if unseen || unread_count > 0 { desk_activity() } else { "" },
     at_ms: latest,
     over: ch.over.words(),
   }
@@ -516,7 +749,9 @@ fn room_menu(cur : model::UiSnapshot, ch : model::ChannelRecoverability, with_ai
         }
       }
     }
-    let more : Array[(String, ActiveSheet)] = if !ch.made_by_me {
+    let more : Array[(String, ActiveSheet)] = if is_group_chat(cur, ch.channel_id) {
+      [(say_leave_group(), ActiveSheet::LeaveConfirm(ch.channel_id))]
+    } else if !ch.made_by_me {
       [(model::say_leave_chat(lang()), ActiveSheet::LeaveConfirm(ch.channel_id))]
     } else if !model::room_waits(ch) && !model::nobody_came(ch) {
       [(model::say_remove_who(lang(), shown_room_name(ch)), ActiveSheet::RemoveConfirm(ch.channel_id))]
@@ -537,7 +772,7 @@ fn room_made_by_me(cur : model::UiSnapshot, channel_id : String) -> Bool {
 /// Whether nothing can be said in a room: nobody took up its link yet, the other cannot be reached, or somebody is still
 /// to go (what is said would still reach them).
 fn room_is_mute(cur : model::UiSnapshot, channel_id : String) -> Bool {
-  model::room_link_waits(cur, channel_id) || room_out_of_reach(cur, channel_id) || room_undone(cur, channel_id) != model::Undone::Nothing
+  room_waits_for_peer(cur, channel_id) || room_out_of_reach(cur, channel_id) || room_undone(cur, channel_id) != model::Undone::Nothing
 }
 
 /// Whether nobody has said anything in it yet, a person or an AI. (Who came in and who left is nothing said.)
@@ -555,8 +790,13 @@ fn room_is_silent(cur : model::UiSnapshot, channel_id : String) -> Bool {
   true
 }
 
+/// Waiting for the other person in a 1v1 room (group chats never wait for a single pairing peer).
+fn room_waits_for_peer(cur : model::UiSnapshot, channel_id : String) -> Bool {
+  !is_group_chat(cur, channel_id) && model::room_link_waits(cur, channel_id)
+}
+
 /// Waiting for the other person, whether or not anything was said.
-fn room_stands(cur : model::UiSnapshot, channel_id : String) -> Bool { model::room_link_waits(cur, channel_id) }
+fn room_stands(cur : model::UiSnapshot, channel_id : String) -> Bool { room_waits_for_peer(cur, channel_id) }
 
 fn room_out_of_reach(cur : model::UiSnapshot, channel_id : String) -> Bool {
   for id in cur.rooms_out_of_reach {
@@ -582,6 +822,10 @@ struct SheetSees {
   comma_signed_in : Bool
   lang : model::Lang
   guest : Bool
+  friends : Array[model::FriendPeer]
+  friend_requests : Array[model::FriendRequest]
+  lookup_result : model::HandleLookupResult
+  is_group : Bool
 }
 
 /// Whether a recovery code is up that is not saved yet. It is shown once: what else would open waits until it is saved.
@@ -590,19 +834,25 @@ fn code_unsaved(sheet : signals::Signal[ActiveSheet], code : signals::Signal[Str
 }
 
 fn sheet_sees(cur : model::UiSnapshot, sheet : ActiveSheet, room_id : String, code : String, was_in~ : Option[Bool] = None) -> SheetSees {
-  let none = SheetSees::{ sheet: sheet, code: "", room: None, menu: [], ais: [], name: "", from: None, step: model::AiStep::Idle, comma_state: model::CommaAiState::Idle, comma_signed_in: false, lang: lang_seen(), guest: cur.is_guest }
+  let none = SheetSees::{ sheet: sheet, code: "", room: None, menu: [], ais: [], name: "", from: None, step: model::AiStep::Idle, comma_state: model::CommaAiState::Idle, comma_signed_in: false, lang: lang_seen(), guest: cur.is_guest, friends: [], friend_requests: [], lookup_result: model::empty_lookup_result(), is_group: false }
   match sheet {
     ActiveSheet::DisconnectConfirm(cid, lid) => SheetSees::{ ..none, name: menu_ai_name(cur, cid, lid) }
     ActiveSheet::RemoveConfirm(id) => SheetSees::{ ..none, room: model::find_channel(cur, id) }
     ActiveSheet::DeleteConfirm(id) => SheetSees::{ ..none, room: model::find_channel(cur, id) }
+    ActiveSheet::LeaveConfirm(id) => SheetSees::{ ..none, room: model::find_channel(cur, id), is_group: is_group_chat(cur, id) }
     ActiveSheet::AccountPopover => SheetSees::{ ..none, name: cur.onboarding.display_name }
     ActiveSheet::RoomMenu => {
       let menu : Array[String] = []
       let room = model::find_channel(cur, room_id)
       if has_ai_session(cur, room_id) { menu.push(model::say_open_my_ai(lang())) }
       if room is Some(ch) { for m in room_menu(cur, ch, with_ais=false) { menu.push(m.0) } }
-      SheetSees::{ ..none, room, menu, ais: menu_ais(cur, room_id) }
+      SheetSees::{ ..none, room, menu, ais: menu_ais(cur, room_id), is_group: is_group_chat(cur, room_id) }
     }
+    ActiveSheet::Contacts => SheetSees::{ ..none, friends: cur.friends, friend_requests: cur.friend_requests, lookup_result: cur.lookup_result }
+    ActiveSheet::NewGroup => SheetSees::{ ..none, friends: cur.friends }
+    ActiveSheet::GroupInfo(id) => SheetSees::{ ..none, room: model::find_channel(cur, id), friends: cur.friends, is_group: is_group_chat(cur, id) }
+    ActiveSheet::RemoveFriendConfirm(uid) => SheetSees::{ ..none, name: friend_name_by_uid(cur, uid) }
+    ActiveSheet::RemoveMemberConfirm(cid, uid) => SheetSees::{ ..none, room: model::find_channel(cur, cid), name: group_member_name(cur, cid, uid) }
     ActiveSheet::RecoveryCode => SheetSees::{ ..none, code: code }
     ActiveSheet::JoinByLink => SheetSees::{ ..none, from: cur.link_from }
     ActiveSheet::AiElsewhere => SheetSees::{ ..none, step: cur.ai_step }
@@ -635,8 +885,16 @@ fn sheet_ask(cur : model::UiSnapshot, sheet : ActiveSheet) -> Option[SheetAsk] {
     }
     ActiveSheet::RemoveConfirm(cid) =>
     Some(SheetAsk::{ title: model::say_ask_remove(lang(), room_name(cur, cid)), detail: model::say_remove_ends(lang()), yes: say_remove(), final: true })
-    ActiveSheet::LeaveConfirm(_) =>
-    Some(SheetAsk::{ title: model::say_ask_leave(lang()), detail: model::say_leave_takes_ai(lang()), yes: model::say_leave(lang()), final: true })
+    ActiveSheet::RemoveFriendConfirm(uid) =>
+    Some(SheetAsk::{ title: say_ask_remove_friend(friend_name_by_uid(cur, uid)), detail: say_remove_friend_detail(), yes: say_remove_friend(), final: true })
+    ActiveSheet::RemoveMemberConfirm(cid, uid) =>
+    Some(SheetAsk::{ title: say_ask_remove_member(group_member_name(cur, cid, uid)), detail: say_remove_member_detail(), yes: say_remove_member_short(), final: true })
+    ActiveSheet::LeaveConfirm(cid) =>
+    if is_group_chat(cur, cid) {
+      Some(SheetAsk::{ title: say_ask_leave_group(), detail: say_leave_group_detail(), yes: say_leave_group(), final: true })
+    } else {
+      Some(SheetAsk::{ title: model::say_ask_leave(lang()), detail: model::say_leave_takes_ai(lang()), yes: model::say_leave(lang()), final: true })
+    }
     ActiveSheet::DeleteConfirm(cid) => {
       let active = match model::find_channel(cur, cid) {
         Some(ch) => !ch.over.is_final()
@@ -663,6 +921,8 @@ fn sheet_ask_done(cur : model::UiSnapshot, sheet : ActiveSheet) -> Option[model:
       Some(ch) => Some(model::Cmd::RemovePerson(cid, ch.peer_user_id))
       None => None
     }
+    ActiveSheet::RemoveFriendConfirm(uid) => Some(model::Cmd::RemoveFriend(uid))
+    ActiveSheet::RemoveMemberConfirm(cid, uid) => Some(model::Cmd::RemovePerson(cid, uid))
     ActiveSheet::LeaveConfirm(cid) => Some(model::Cmd::LeaveChat(cid))
     ActiveSheet::DeleteConfirm(cid) => Some(model::Cmd::DeleteChat(cid))
     ActiveSheet::SignOutConfirm => Some(model::Cmd::SwitchAccount(""))
@@ -701,6 +961,7 @@ fn Page::try_again_words(self : Page, channel_id : String) -> String {
 
 fn room_name(cur : model::UiSnapshot, channel_id : String) -> String {
   match model::find_channel(cur, channel_id) {
+    Some(ch) if is_group_chat(cur, channel_id) => chat_called(cur, ch)
     Some(ch) => shown_room_name(ch)
     None => model::say_a_chat(lang())
   }
@@ -741,6 +1002,9 @@ fn sheet_title(cur : model::UiSnapshot, sheet : ActiveSheet, room_id : String) -
     ActiveSheet::PrivacyNotice => say_privacy_title()
     ActiveSheet::RoomMenu => room_name(cur, room_id)
     ActiveSheet::RecoveryCode => say_keep_code()
+    ActiveSheet::Contacts => say_tab_contacts()
+    ActiveSheet::NewGroup => say_new_group()
+    ActiveSheet::GroupInfo(_) => say_group_info()
     _ => ""
   }
 }
@@ -748,8 +1012,8 @@ fn sheet_title(cur : model::UiSnapshot, sheet : ActiveSheet, room_id : String) -
 fn sheet_is_for_channel(sheet : ActiveSheet, cid : String) -> Bool {
   match sheet {
     ActiveSheet::RoomMenu => true
-    ActiveSheet::DeleteConfirm(id) | ActiveSheet::LeaveConfirm(id) | ActiveSheet::RemoveConfirm(id) => id == cid
-    ActiveSheet::DisconnectConfirm(id, _) => id == cid
+    ActiveSheet::DeleteConfirm(id) | ActiveSheet::LeaveConfirm(id) | ActiveSheet::RemoveConfirm(id) | ActiveSheet::GroupInfo(id) => id == cid
+    ActiveSheet::DisconnectConfirm(id, _) | ActiveSheet::RemoveMemberConfirm(id, _) => id == cid
     _ => false
   }
 }

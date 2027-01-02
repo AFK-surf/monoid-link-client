@@ -204,7 +204,8 @@ fn desktop_history_height(cur : model::UiSnapshot) -> Double {
   let row = name + preview + 20.0
   let extra = (title - 32.0).max(0.0) + (name - 28.0).max(0.0)
   let reminder = if code_to_keep(cur) { 56.0 } else { 0.0 }
-  (120.0 + extra + row * cur.onboarding.channels.length().to_double() + reminder).min(520.0)
+  let im_rows = if cur.is_guest { 0.0 } else if cur.friends.length() >= 2 { 92.0 } else { 46.0 }
+  (120.0 + extra + row * cur.onboarding.channels.length().to_double() + reminder + im_rows).min(560.0)
 }
 
 /// Keep the button under the pointer when its preview changes.
@@ -214,12 +215,18 @@ fn desktop_room_row(parent : view::View, room : signals::Signal[RoomLook], pendi
     row.reacts(fn() { selected(room.get().id) }, fn(active : Bool) -> Unit {
       if active { row.tree.show_in_sight(row.id()) }
     })
-    let _ = desktop_ui::Avatar(
-      row,
-      content=fn() { desktop_ui::AvatarContent::Shaped(invar_avatars::portrait_for(room.get().name).image()) },
-      size=desktop_ui::AvatarSize::S,
-      tint=desktop_ui::AvatarTint::Neutral,
-    )
+    row.switch_by(fn() { room.get().is_group }, fn(av_slot : view::View, is_grp : Bool) {
+      if is_grp {
+        desktop_group_avatar_stack(av_slot, fn() { room.get().member_names }, size=desktop_ui::AvatarSize::S)
+      } else {
+        let _ = desktop_ui::Avatar(
+          av_slot,
+          content=fn() { desktop_ui::AvatarContent::Shaped(invar_avatars::portrait_for(room.get().name).image()) },
+          size=desktop_ui::AvatarSize::S,
+          tint=desktop_ui::AvatarTint::Neutral,
+        )
+      }
+    }, contents=true)
     let _ = row.box(fn(meta : view::View) -> Unit {
       let _ = meta.fill().min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
       let _ = desktop_label(meta, fn() { room.get().name }, 14.0, 500, history_name_line, fn() { desktop_tokens::theme(meta).ink })
@@ -227,10 +234,14 @@ fn desktop_room_row(parent : view::View, room : signals::Signal[RoomLook], pendi
         let _ = desktop_label(at, fn() { room.get().line }, 13.0, 400, history_preview_line, fn() { desktop_tokens::theme(at).ink2 })
       }, contents=true)
     })
-    activity_dot(row, fn() {
-      if pending is Some(local) { local.get(room.get().id) is Some(_) }
-      else { room.get().unseen }
-    })
+    if room.get().unread_count > 1 || (room.get().is_group && room.get().unread_count > 0) {
+      desktop_unread_badge(row, fn() { room.get().unread_count })
+    } else {
+      activity_dot(row, fn() {
+        if pending is Some(local) { local.get(room.get().id) is Some(_) }
+        else { room.get().unseen }
+      })
+    }
   }, value=fn() { room.get().list_state })
 }
 
@@ -361,6 +372,10 @@ fn desktop_dialog_overlay(
   paste_link_field : ui::Field,
   name_field : ui::Field,
   name_saving : signals::Signal[Bool],
+  contact_search_field : ui::Field,
+  group_title_field : ui::Field,
+  group_picked : signals::Signal[Array[String]],
+  group_invite_picked : signals::Signal[Array[String]],
   clear_busy : signals::Signal[Bool],
   recovery_code_to_save : String,
   selected_channel_id : String,
@@ -414,8 +429,12 @@ fn desktop_dialog_overlay(
     let _ = scrim.box(fn(card : view::View) -> Unit {
       round_buttons(card, true)
       // (round about one point with the presses in its corners: 16 round and 14 in, and what closes it 12 and 18)
+      let dialog_w = match active_sheet {
+        ActiveSheet::Contacts | ActiveSheet::NewGroup | ActiveSheet::GroupInfo(_) => 460.0
+        _ => 420.0
+      }
       let _ = card
-        .width(view::Live::Is(Some(420.0)))
+        .width(view::Live::Is(Some(dialog_w)))
         .corners(all_round(30.0))
         .padding(view::Live::Is((dialog_words_in, 16.0, dialog_words_in, dialog_in)))
         .gap(view::Live::Is(14.0))
@@ -753,6 +772,15 @@ fn desktop_dialog_overlay(
             })
           })
         }
+        ActiveSheet::Contacts => {
+          desktop_contacts_dialog(card, page, contact_search_field, worker, open_sheet, on_close)
+        }
+        ActiveSheet::NewGroup => {
+          desktop_new_group_dialog(card, page, group_title_field, group_picked, worker, on_close)
+        }
+        ActiveSheet::GroupInfo(cid) => {
+          desktop_group_info_dialog(card, page, cid, group_title_field, group_invite_picked, worker, open_sheet, on_close)
+        }
         ActiveSheet::RecoveryCode => {
           let ready = read_first(card)
           let _ = desktop_label(card, fn() { say_code_once() }, 13.0, 400, 19.0, fn() { desktop_tokens::theme(card).ink2 }, wrap=true)
@@ -900,6 +928,15 @@ pub fn build_desktop_view(
   let paste_link_field = ui::Field::new()
   let name_field = ui::Field::new()
   let name_saving = signals::signal(false)
+  let contact_search_field = ui::Field::new()
+  let group_title_field = ui::Field::new()
+  let group_picked : signals::Signal[Array[String]] = signals::signal([])
+  let group_invite_picked : signals::Signal[Array[String]] = signals::signal([])
+  if sheet_kind.untracked() is ActiveSheet::GroupInfo(cid) {
+    if model::find_channel(page.shown.v, cid) is Some(ch) {
+      group_title_field.set(ch.channel_name)
+    }
+  }
   let clear_busy = signals::signal(false)
   let wiping = signals::signal(WipeState::Idle)
   if sheet_kind.untracked() == ActiveSheet::AccountPopover {
@@ -933,6 +970,18 @@ pub fn build_desktop_view(
     } else {
       if k == ActiveSheet::AccountPopover {
         name_field.set(page.shown.v.onboarding.display_name)
+      }
+      if k == ActiveSheet::NewGroup {
+        group_title_field.set("")
+        group_picked.set([])
+      }
+      if k is ActiveSheet::GroupInfo(cid) {
+        let title = match model::find_channel(page.shown.v, cid) {
+          Some(ch) => ch.channel_name
+          None => ""
+        }
+        group_title_field.set(title)
+        group_invite_picked.set([])
       }
       sheet_kind.set(k)
     }
@@ -1597,13 +1646,15 @@ pub fn build_desktop_view(
         notice.set("")
         page.say()
       }
-      _ => match model::after_doubt(page.told.v, ev) {
-        Some(told) => {
-          page.told.v = told
-          page.say()
-        }
-        None => {
-          let _ = flow.hears(ev)
+      _ => if !page.apply_im_ev(ev) {
+        match model::after_doubt(page.told.v, ev) {
+          Some(told) => {
+            page.told.v = told
+            page.say()
+          }
+          None => {
+            let _ = flow.hears(ev)
+          }
         }
       }
     }
@@ -1836,6 +1887,20 @@ pub fn build_desktop_view(
                       open.set(false)
                       if embedded { worker.send(model::Cmd::RegenerateRecoveryCode) } else { open_sheet(ActiveSheet::ConfirmRegenerateRecovery) }
                     }, fn() { worker.send(model::Cmd::HushRecoveryReminder) })
+                    sb.show(fn() { !page.about([.Me]).is_guest }, fn(im_slot : view::View) {
+                      desktop_list_row(im_slot, say_tab_contacts, fn() { false }, fn() { open.set(false); open_sheet(ActiveSheet::Contacts) }, fn(row : view::View) {
+                        let _ = desktop_glyph(row, invar_icons::users(), 16.0, fn() { desktop_tokens::theme(row).ink2 })
+                        let _ = desktop_label(row, say_tab_contacts, 14.0, 500, 20.0, fn() { desktop_tokens::theme(row).ink }).grow(view::Live::Is(1.0))
+                        let reqs = fn() { incoming_request_count(page.about([.Friends])) }
+                        desktop_unread_badge(row, reqs)
+                      })
+                      im_slot.show(fn() { page.about([.Friends]).friends.length() >= 2 }, fn(gslot : view::View) {
+                        desktop_list_row(gslot, say_new_group, fn() { false }, fn() { open.set(false); open_sheet(ActiveSheet::NewGroup) }, fn(row : view::View) {
+                          let _ = desktop_glyph(row, invar_icons::user_plus(), 16.0, fn() { desktop_tokens::theme(row).ink2 })
+                          let _ = desktop_label(row, say_new_group, 14.0, 500, 20.0, fn() { desktop_tokens::theme(row).ink }).grow(view::Live::Is(1.0))
+                        })
+                      }, contents=true, at_once=true)
+                    }, contents=true, at_once=true)
                     desktop_list_row(sb, account, fn() { false }, fn() { open.set(false); open_sheet(ActiveSheet::AccountPopover) }, fn(row : view::View) -> Unit {
                       let _ = desktop_label(row, account, 14.0, 500, 20.0, fn() { desktop_tokens::theme(row).ink }).shrink(view::Live::Is(1.0))
                     })
@@ -1862,6 +1927,17 @@ pub fn build_desktop_view(
                 }, contents=true)
               }
             }, contents=true)
+            top.show(fn() { !page.about([.Me]).is_guest }, fn(cslot : view::View) {
+              let btn = desktop_ui::IconButton(
+                cslot,
+                icon=invar_icons::users(),
+                label=say_tab_contacts,
+                kind=desktop_ui::IconButtonKind::Ghost,
+                size=desktop_ui::IconButtonSize::Compact,
+                on_press=fn() { open_sheet(ActiveSheet::Contacts) },
+              )
+              im_request_dot(btn, fn() { incoming_request_count(page.about([.Friends])) > 0 }, phone=false)
+            }, contents=true, at_once=true)
             reconnecting_words(top, true, page)
           })
         })
@@ -1886,6 +1962,10 @@ pub fn build_desktop_view(
           paste_link_field,
           name_field,
           name_saving,
+          contact_search_field,
+          group_title_field,
+          group_picked,
+          group_invite_picked,
           clear_busy,
           recovery_code_to_save.untracked(),
           cur_ch,
@@ -1914,8 +1994,12 @@ pub fn build_desktop_view(
     said_briefly(shell, true, fn() { notice.get() }, fn(wide : Double) {
       let inset = desk_inset(shell.window_w())
       let host = match page.window_keys.v { Some(keys) => keys().left; None => 0.0 }
-      let right = (page.heads_end() - inset).max(desktop_tokens::sp_16) + 152.0 + (if room_now() == "" { 0.0 } else { ROW_TALL + desktop_tokens::sp_8 })
-      let left = if page.shown.v.onboarding.channels.length() > 0 { 80.0 } else { 112.0 }
+      let right = (page.heads_end() - inset).max(desktop_tokens::sp_16) + (if room_now() == "" { 152.0 } else { 120.0 + ROW_TALL + desktop_tokens::sp_8 })
+      let left = if page.shown.v.onboarding.channels.length() > 0 {
+        if page.shown.v.is_guest { 80.0 } else { 108.0 }
+      } else {
+        112.0
+      }
       page.brief_place(shell, wide, (inset, inset), TOP_MIDDLE, (host.max(inset) - inset + left, right))
     })
   })

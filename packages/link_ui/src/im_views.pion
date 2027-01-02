@@ -1,0 +1,911 @@
+// Native IM Phase 1 views (contacts, @handle search, friend requests, 1v1 DM launch,
+// group creation, group info & member management, group avatar stacks, unread badges).
+// Strictly gated behind `!cur.is_guest`; Guest mode stays completely unchanged.
+// Uses pure invar-ui components (`mobile_ui`, `desktop_ui`, `invar_avatars`, `invar_icons`).
+
+import "desktop_tokens"
+import "desktop_ui"
+import "invar_avatars"
+import "invar_icons"
+import "link_model" as model
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn im_has_uid(list : Array[String], uid : String) -> Bool {
+  for x in list {
+    if x == uid { return true }
+  }
+  false
+}
+
+fn im_toggle_uid(picked : signals::Signal[Array[String]], uid : String) -> Unit {
+  let cur = picked.untracked()
+  let next : Array[String] = []
+  let mut removed = false
+  for x in cur {
+    if x == uid {
+      removed = true
+    } else {
+      next.push(x)
+    }
+  }
+  if !removed && next.length() < 99 {
+    next.push(uid)
+  }
+  picked.set(next)
+}
+
+fn non_member_friends(cur : model::UiSnapshot, ch : model::ChannelRecoverability) -> Array[model::FriendPeer] {
+  let out : Array[model::FriendPeer] = []
+  let active = active_group_people(ch)
+  for f in cur.friends {
+    let mut in_room = false
+    for p in active {
+      if p.user_id == f.user_id {
+        in_room = true
+        break
+      }
+    }
+    if !in_room { out.push(f) }
+  }
+  out
+}
+
+fn lookup_display_name(res : model::HandleLookupResult) -> String {
+  let dn = res.display_name.trim().to_string()
+  if dn != "" { return dn }
+  if res.handle != "" { "@\{res.handle}" } else { res.user_id }
+}
+
+fn request_display_name(req : model::FriendRequest) -> String {
+  let dn = req.display_name.trim().to_string()
+  if dn != "" { return dn }
+  if req.handle != "" { "@\{req.handle}" } else { req.user_id }
+}
+
+fn im_count_badge_kind(count : Int) -> mobile_ui::BadgeKind {
+  if count <= 0 { mobile_ui::BadgeKind::NoBadge }
+  else if count > 99 { mobile_ui::BadgeKind::Count("99+") }
+  else { mobile_ui::BadgeKind::Count(count.to_string()) }
+}
+
+fn im_desktop_badge_kind(count : Int) -> desktop_ui::BadgeKind {
+  if count <= 0 { desktop_ui::BadgeKind::NoBadge }
+  else if count > 99 { desktop_ui::BadgeKind::Count("99+") }
+  else { desktop_ui::BadgeKind::Count(count.to_string()) }
+}
+
+/// Subtle accent dot on the Contacts icon button (distinct from chat `Role::Status` activity dots).
+fn im_request_dot(btn : view::View, show : () -> Bool, phone~ : Bool = false) -> Unit {
+  btn.show(show, fn(dot_slot : view::View) {
+    let d = if phone { 7.0 } else { 6.5 }
+    let edge = if phone { 6.0 } else { 3.0 }
+    let _ = dot_slot
+      .over(view::Live::Is(true), edges=(None, Some(edge), Some(edge), None))
+      .points(view::Live::Is(false))
+      .fixed(d, d)
+      .corners(view::Live::Is(Some((d / 2.0, d / 2.0, d / 2.0, d / 2.0))))
+      .ground(view::Live::By(fn() {
+        if phone { mobile_tokens::theme(dot_slot).accent } else { desktop_tokens::theme(dot_slot).accent }
+      }))
+  }, at_once=true)
+}
+
+fn im_submit_search(field : ui::Field, worker : ui::Worker[model::Cmd, model::Ev]) -> Unit {
+  let q = field.text().trim().to_string()
+  if q == "" { return () }
+  worker.send(model::Cmd::LookupHandle(q))
+}
+
+// ============================================================================
+// Mobile native IM widgets (`mobile_ui` + `mobile_tokens` + `invar_avatars`)
+// ============================================================================
+
+fn mobile_group_avatar_stack(
+  parent : view::View,
+  names : () -> Array[String],
+  size~ : mobile_ui::AvatarSize = mobile_ui::AvatarSize::M,
+) -> Unit {
+  let _ = mobile_ui::AvatarStack(
+    parent,
+    person=fn(i : Int) -> mobile_ui::Participant {
+      let list = names()
+      let nm = if i < list.length() { list[i] } else { "" }
+      mobile_ui::Participant::new(
+        nm,
+        avatar=mobile_ui::AvatarContent::Shaped(
+          invar_avatars::portrait_for(nm, kind=invar_avatars::PortraitKind::Person).image(),
+        ),
+      )
+    },
+    total=fn() { names().length() },
+    size~,
+    summary=false,
+  )
+}
+
+fn mobile_unread_badge(parent : view::View, count : () -> Int) -> Unit {
+  parent.show(fn() { count() > 0 }, fn(at : view::View) {
+    let _ = mobile_ui::Badge(
+      at,
+      kind=fn() { im_count_badge_kind(count()) },
+      tone=mobile_ui::Ink::Accent,
+    )
+  }, at_once=true)
+}
+
+fn mobile_person_avatar(parent : view::View, name : String, size~ : mobile_ui::AvatarSize = mobile_ui::AvatarSize::M) -> Unit {
+  let _ = mobile_ui::Avatar(
+    parent,
+    content=fn() {
+      mobile_ui::AvatarContent::Shaped(
+        invar_avatars::portrait_for(name, kind=invar_avatars::PortraitKind::Person).image(),
+      )
+    },
+    size~,
+    tint=mobile_ui::AvatarTint::Neutral,
+  )
+}
+
+fn mobile_person_meta(parent : view::View, title : String, subtitle : String) -> Unit {
+  let _ = parent.box(fn(col : view::View) {
+    let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+    let _ = mobile_ui::Label(col, text=fn() { title }, style=mobile_tokens::TextStyle::Body, weight=500, lines=mobile_ui::Lines::One)
+    if subtitle != "" {
+      let _ = mobile_ui::Label(col, text=fn() { subtitle }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
+    }
+  })
+}
+
+fn mobile_contacts_tab(
+  parent : view::View,
+  page : Page,
+  search_field : ui::Field,
+  worker : ui::Worker[model::Cmd, model::Ev],
+  open_sheet : (ActiveSheet) -> Unit,
+  min_hit : Double,
+) -> Unit {
+  let _ = parent.box(fn(col : view::View) {
+    let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_16))
+      .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_20)))
+    // 1. Search by @handle
+    let _ = mobile_ui::SearchField(
+      col,
+      field=search_field,
+      placeholder=say_search_people_hint,
+      label=say_search_people,
+      on_submit=fn(_q : String) { im_submit_search(search_field, worker) },
+      size=mobile_ui::SearchFieldSize::Regular,
+    )
+    // Search result (appears cleanly right beneath SearchField)
+    col.switch_by(fn() { page.about([.Friends]).lookup_result }, fn(slot : view::View, res : model::HandleLookupResult) {
+      if !res.found && res.error == "" { return () }
+      let _ = mobile_ui::WellGroup(slot, label=say_search_people, children=fn(well : view::View) {
+        if !res.found {
+          let _ = well.box(fn(row : view::View) {
+            let _ = row.fills_across(view::Live::Is(true)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_12, mobile_tokens::sp_16, mobile_tokens::sp_12)))
+            let msg = if res.error != "" { res.error } else { say_no_user_found() }
+            let _ = mobile_ui::Label(row, text=fn() { msg }, style=mobile_tokens::TextStyle::Subheadline, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::Wrap)
+          })
+          return ()
+        }
+        let nm = lookup_display_name(res)
+        let handle_line = if res.handle != "" { "@\{res.handle}" } else { "" }
+        let cur = page.shown.v
+        let already = is_friend_uid(cur, res.user_id)
+        let pending = has_outgoing_request_uid(cur, res.user_id)
+        let _ = well.box(fn(row : view::View) {
+          let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(mobile_tokens::sp_12)).min_height(view::Live::Is(Some(min_hit)))
+            .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_8)))
+          mobile_person_avatar(row, nm, size=mobile_ui::AvatarSize::M)
+          mobile_person_meta(row, nm, handle_line)
+          if already {
+            let _ = mobile_ui::Button(
+              row,
+              label=say_send_message,
+              kind=mobile_ui::ButtonKind::Ink,
+              size=mobile_ui::ButtonSize::S,
+              on_press=fn() { worker.send(model::Cmd::OpenDirectChat(res.user_id)) },
+            ).shrink(view::Live::Is(0.0))
+          } else if pending {
+            let _ = mobile_ui::Label(row, text=say_waiting_accept, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary)
+              .shrink(view::Live::Is(0.0))
+          } else {
+            let _ = mobile_ui::Button(
+              row,
+              label=say_add_friend,
+              kind=mobile_ui::ButtonKind::Ink,
+              size=mobile_ui::ButtonSize::S,
+              on_press=fn() { worker.send(model::Cmd::SendFriendRequest(res.user_id)) },
+            ).shrink(view::Live::Is(0.0))
+          }
+        })
+      }).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+    }, contents=true)
+    // 2. Friend requests (hidden when empty)
+    col.switch_by(fn() { page.about([.Friends]).friend_requests }, fn(slot : view::View, reqs : Array[model::FriendRequest]) {
+      if reqs.length() == 0 { return () }
+      let _ = mobile_ui::WellGroup(slot, label=say_friend_requests, children=fn(well : view::View) {
+        for i, req in reqs {
+          if i > 0 { mobile_row_rule(well, mobile_tokens::sp_16 + mobile_tokens::avatar_m + mobile_tokens::sp_12) }
+          let nm = request_display_name(req)
+          let handle_line = if req.handle != "" { "@\{req.handle}" } else { "" }
+          let _ = well.box(fn(row : view::View) {
+            let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(mobile_tokens::sp_8)).min_height(view::Live::Is(Some(min_hit)))
+              .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_12, mobile_tokens::sp_8)))
+            mobile_person_avatar(row, nm, size=mobile_ui::AvatarSize::M)
+            mobile_person_meta(row, nm, handle_line)
+            if req.incoming {
+              let _ = mobile_ui::Button(
+                row,
+                label=say_decline,
+                kind=mobile_ui::ButtonKind::Secondary,
+                size=mobile_ui::ButtonSize::S,
+                on_press=fn() { worker.send(model::Cmd::DeclineFriendRequest(req.request_id)) },
+              ).shrink(view::Live::Is(0.0))
+              let _ = mobile_ui::Button(
+                row,
+                label=say_accept,
+                kind=mobile_ui::ButtonKind::Ink,
+                size=mobile_ui::ButtonSize::S,
+                on_press=fn() { worker.send(model::Cmd::AcceptFriendRequest(req.request_id, false)) },
+              ).shrink(view::Live::Is(0.0))
+            } else {
+              let _ = mobile_ui::Label(row, text=say_waiting_accept, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary)
+                .shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, mobile_tokens::sp_4, 0.0)))
+            }
+          })
+        }
+      }).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+    }, contents=true)
+    // 3. Create group entry (when >= 2 friends)
+    col.show(fn() { page.about([.Friends]).friends.length() >= 2 }, fn(slot : view::View) {
+      let _ = mobile_ui::WellGroup(slot, label=say_new_group, children=fn(well : view::View) {
+        let _ = mobile_ui::Row(
+          well,
+          title=say_new_group,
+          leading=mobile_ui::Leading::Glyph(invar_icons::users(), mobile_ui::Ink::Primary),
+          trailing=mobile_ui::Trailing::Push,
+          density=mobile_ui::RowDensity::Well,
+          on_press=fn() { open_sheet(ActiveSheet::NewGroup) },
+        )
+      }).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+    }, contents=true, at_once=true)
+    // 4. Friends list
+    col.switch_by(fn() { page.about([.Friends]).friends }, fn(slot : view::View, friends : Array[model::FriendPeer]) {
+      if friends.length() == 0 {
+        let _ = slot.box(fn(empty : view::View) {
+          let _ = empty.fills_across(view::Live::Is(true)).padding(view::Live::Is((mobile_tokens::sp_8, mobile_tokens::sp_20, mobile_tokens::sp_8, mobile_tokens::sp_20)))
+          let _ = mobile_ui::Label(empty, text=say_no_friends_yet, style=mobile_tokens::TextStyle::Subheadline, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::Wrap, centered=true)
+            .fills_across(view::Live::Is(true))
+        })
+        return ()
+      }
+      let _ = mobile_ui::WellGroup(slot, label=say_contacts_list, children=fn(well : view::View) {
+        for i, f in friends {
+          if i > 0 { mobile_row_rule(well, mobile_tokens::sp_16 + mobile_tokens::avatar_m + mobile_tokens::sp_12) }
+          let nm = friend_display_label(f)
+          let handle_line = if f.handle != "" { "@\{f.handle}" } else { "" }
+          let uid = f.user_id
+          let _ = well.box(fn(row : view::View) {
+            let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(mobile_tokens::sp_8)).min_height(view::Live::Is(Some(min_hit)))
+              .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_8, mobile_tokens::sp_8)))
+            let _ = row.box(fn(tap : view::View) {
+              let _ = tap.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                .lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_12))
+                .min_height(view::Live::Is(Some(min_hit)))
+                .presses(view::Live::Is(true))
+                .on_press(fn() { worker.send(model::Cmd::OpenDirectChat(uid)) })
+                .says(view::Live::Is(Some(view::said(view::Role::Button, label=nm, value=say_send_message()))))
+              mobile_person_avatar(tap, nm, size=mobile_ui::AvatarSize::M)
+              mobile_person_meta(tap, nm, handle_line)
+            })
+            let _ = mobile_ui::IconButton(
+              row,
+              icon=invar_icons::user_minus(),
+              label=fn() { say_remove_friend() },
+              kind=mobile_ui::IconButtonKind::Plain,
+              tier=mobile_ui::RoundTier::Compact,
+              on_press=fn() { open_sheet(ActiveSheet::RemoveFriendConfirm(uid)) },
+            ).shrink(view::Live::Is(0.0))
+          })
+        }
+      }).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+    }, contents=true)
+  })
+}
+
+fn mobile_new_group_sheet(
+  parent : view::View,
+  page : Page,
+  title_field : ui::Field,
+  picked : signals::Signal[Array[String]],
+  worker : ui::Worker[model::Cmd, model::Ev],
+  on_close : () -> Unit,
+  min_hit : Double,
+) -> Unit {
+  let friends = page.shown.v.friends
+  let _ = mobile_ui::TextField(
+    parent,
+    field=title_field,
+    placeholder=say_group_name_hint,
+    label=say_group_name,
+  ).corners(all_round(mobile_tokens::field_h / 2.0))
+  let _ = mobile_ui::Label(parent, text=say_select_members, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary)
+    .padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
+  if friends.length() == 0 {
+    let _ = mobile_told(parent, say_no_friends_yet)
+  } else {
+    let _ = mobile_ui::WellGroup(parent, label=say_select_members, children=fn(well : view::View) {
+      for i, f in friends {
+        if i > 0 { mobile_row_rule(well, mobile_tokens::sp_16 + mobile_tokens::avatar_s + mobile_tokens::sp_12) }
+        let nm = friend_display_label(f)
+        let sub = if f.handle != "" { "@\{f.handle}" } else { "" }
+        let uid = f.user_id
+        let _ = well.box(fn(row : view::View) {
+          let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(mobile_tokens::sp_12)).min_height(view::Live::Is(Some(min_hit)))
+            .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_8)))
+            .presses(view::Live::Is(true))
+            .on_press(fn() { im_toggle_uid(picked, uid) })
+            .says(view::Live::By(fn() { Some(view::said(view::Role::Checkbox, label=nm, selected=im_has_uid(picked.get(), uid))) }))
+          mobile_person_avatar(row, nm, size=mobile_ui::AvatarSize::S)
+          mobile_person_meta(row, nm, sub)
+          row.show(fn() { im_has_uid(picked.get(), uid) }, fn(at : view::View) {
+            let _ = mobile_ui::Glyph(at, name=invar_icons::check(), size=18.0, ink=mobile_ui::Ink::Accent)
+          }, contents=true, at_once=true)
+        })
+      }
+    }).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+  }
+  let _ = mobile_ui::Button(
+    parent,
+    label=fn() { say_create_group_count(picked.get().length()) },
+    kind=mobile_ui::ButtonKind::Ink,
+    size=mobile_ui::ButtonSize::L,
+    fill=true,
+    disabled=fn() { let n = picked.get().length(); n < 2 || n > 99 },
+    on_press=fn() {
+      let ids = picked.untracked()
+      if ids.length() < 2 || ids.length() > 99 { return () }
+      let title = title_field.text().trim().to_string()
+      worker.send(model::Cmd::CreateGroupChat(title, ids.to_imm()))
+      title_field.set("")
+      picked.set([])
+      on_close()
+    },
+  ).min_height(view::Live::Is(Some(min_hit)))
+}
+
+fn mobile_group_info_sheet(
+  parent : view::View,
+  page : Page,
+  cid : String,
+  title_field : ui::Field,
+  invite_picked : signals::Signal[Array[String]],
+  worker : ui::Worker[model::Cmd, model::Ev],
+  open_sheet : (ActiveSheet) -> Unit,
+  on_close : () -> Unit,
+  min_hit : Double,
+) -> Unit {
+  let cur = page.shown.v
+  guard model::find_channel(cur, cid) is Some(ch) else {
+    let _ = mobile_told(parent, fn() { say_unnamed_group() })
+    return ()
+  }
+  let is_owner = ch.made_by_me
+  let active_people = active_group_people(ch)
+  // Group title section (editable by owner)
+  if is_owner {
+    let save_title = fn() {
+      let next = title_field.text().trim().to_string()
+      if next == "" { return () }
+      worker.send(model::Cmd::RenameChannel(cid, next))
+      on_close()
+    }
+    let _ = parent.box(fn(trow : view::View) {
+      let _ = trow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_8))
+      let _ = mobile_ui::TextField(
+        trow,
+        field=title_field,
+        placeholder=say_group_name_hint,
+        label=say_group_name,
+        on_submit=save_title,
+      ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).corners(all_round(mobile_tokens::field_h / 2.0))
+      let _ = mobile_ui::Button(
+        trow,
+        label=say_save_short,
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::S,
+        disabled=fn() {
+          let next = title_field.text().trim().to_string()
+          next == "" || next == ch.channel_name.trim().to_string()
+        },
+        on_press=save_title,
+      ).shrink(view::Live::Is(0.0))
+    })
+  } else {
+    let _ = mobile_ui::Label(parent, text=fn() { chat_called(cur, ch) }, style=mobile_tokens::TextStyle::Title3, weight=600)
+  }
+  // Members section
+  let _ = mobile_ui::Label(
+    parent,
+    text=fn() { "\{say_group_members()} (\{active_people.length()})" },
+    style=mobile_tokens::TextStyle::Footnote,
+    ink=mobile_ui::Ink::Secondary,
+  ).padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
+  let _ = mobile_ui::WellGroup(parent, label=say_group_members, children=fn(well : view::View) {
+    for i, p in active_people {
+      if i > 0 { mobile_row_rule(well, mobile_tokens::sp_16 + mobile_tokens::avatar_s + mobile_tokens::sp_12) }
+      let nm = if p.name.trim().to_string() != "" { p.name } else if p.me { say_me() } else { p.user_id }
+      let is_person_owner = is_owner && p.me
+      let sub = if is_person_owner { say_group_owner() } else { "" }
+      let uid = p.user_id
+      let _ = well.box(fn(row : view::View) {
+        let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(mobile_tokens::sp_12)).min_height(view::Live::Is(Some(min_hit)))
+          .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_12, mobile_tokens::sp_8)))
+        mobile_person_avatar(row, nm, size=mobile_ui::AvatarSize::S)
+        mobile_person_meta(row, nm, sub)
+        if is_owner && !p.me {
+          let _ = mobile_ui::Button(
+            row,
+            label=say_remove_member_short,
+            kind=mobile_ui::ButtonKind::Secondary,
+            size=mobile_ui::ButtonSize::S,
+            on_press=fn() { open_sheet(ActiveSheet::RemoveMemberConfirm(cid, uid)) },
+          ).shrink(view::Live::Is(0.0))
+        }
+      })
+    }
+  }).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+  // Invite non-member friends
+  let candidates = non_member_friends(cur, ch)
+  if candidates.length() > 0 {
+    let _ = mobile_ui::Label(parent, text=say_invite_friends, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary)
+      .padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
+    let _ = mobile_ui::WellGroup(parent, label=say_invite_friends, children=fn(well : view::View) {
+      for i, f in candidates {
+        if i > 0 { mobile_row_rule(well, mobile_tokens::sp_16 + mobile_tokens::avatar_s + mobile_tokens::sp_12) }
+        let nm = friend_display_label(f)
+        let sub = if f.handle != "" { "@\{f.handle}" } else { "" }
+        let uid = f.user_id
+        let _ = well.box(fn(row : view::View) {
+          let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(mobile_tokens::sp_12)).min_height(view::Live::Is(Some(min_hit)))
+            .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_8)))
+            .presses(view::Live::Is(true))
+            .on_press(fn() { im_toggle_uid(invite_picked, uid) })
+          mobile_person_avatar(row, nm, size=mobile_ui::AvatarSize::S)
+          mobile_person_meta(row, nm, sub)
+          row.show(fn() { im_has_uid(invite_picked.get(), uid) }, fn(at : view::View) {
+            let _ = mobile_ui::Glyph(at, name=invar_icons::check(), size=18.0, ink=mobile_ui::Ink::Accent)
+          }, contents=true, at_once=true)
+        })
+      }
+    }).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+    let _ = mobile_ui::Button(
+      parent,
+      label=fn() {
+        let n = invite_picked.get().length()
+        if n > 0 { "\{say_invite()} (\{n})" } else { say_invite() }
+      },
+      kind=mobile_ui::ButtonKind::Secondary,
+      size=mobile_ui::ButtonSize::M,
+      fill=true,
+      disabled=fn() { invite_picked.get().length() == 0 },
+      on_press=fn() {
+        let ids = invite_picked.untracked()
+        if ids.length() == 0 { return () }
+        worker.send(model::Cmd::AddGroupMembers(cid, ids.to_imm()))
+        invite_picked.set([])
+      },
+    ).min_height(view::Live::Is(Some(min_hit)))
+  }
+  // Destructive actions isolated at bottom
+  let _ = mobile_ui::WellGroup(parent, label=say_leave_group, children=fn(well : view::View) {
+    let _ = mobile_ui::DestructiveRow(
+      well,
+      title=say_leave_group,
+      icon=invar_icons::log_out(),
+      density=mobile_ui::RowDensity::Well,
+      on_press=fn() { open_sheet(ActiveSheet::LeaveConfirm(cid)) },
+    )
+    mobile_row_rule(well, mobile_tokens::sp_16)
+    let _ = mobile_ui::DestructiveRow(
+      well,
+      title=fn() { model::say_delete_chat(lang()) },
+      icon=invar_icons::trash(),
+      density=mobile_ui::RowDensity::Well,
+      on_press=fn() { open_sheet(ActiveSheet::DeleteConfirm(cid)) },
+    )
+  }).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+}
+
+// ============================================================================
+// Desktop native IM widgets (`desktop_ui` + `desktop_tokens` + `invar_avatars`)
+// ============================================================================
+
+fn desktop_group_avatar_stack(
+  parent : view::View,
+  names : () -> Array[String],
+  size~ : desktop_ui::AvatarSize = desktop_ui::AvatarSize::S,
+) -> Unit {
+  let _ = desktop_ui::AvatarGroup(
+    parent,
+    names~,
+    most=3,
+    size~,
+    face=fn(_i : Int, nm : String) -> desktop_ui::AvatarContent {
+      desktop_ui::AvatarContent::Shaped(
+        invar_avatars::portrait_for(nm, kind=invar_avatars::PortraitKind::Person).image(),
+      )
+    },
+  )
+}
+
+fn desktop_unread_badge(parent : view::View, count : () -> Int) -> Unit {
+  parent.show(fn() { count() > 0 }, fn(at : view::View) {
+    let _ = desktop_ui::Badge(
+      at,
+      kind=fn() { im_desktop_badge_kind(count()) },
+      tone=desktop_ui::Ink::Accent,
+    )
+  }, at_once=true)
+}
+
+fn desktop_person_avatar(parent : view::View, name : String, size~ : desktop_ui::AvatarSize = desktop_ui::AvatarSize::S) -> Unit {
+  let _ = desktop_ui::Avatar(
+    parent,
+    content=fn() {
+      desktop_ui::AvatarContent::Shaped(
+        invar_avatars::portrait_for(name, kind=invar_avatars::PortraitKind::Person).image(),
+      )
+    },
+    size~,
+    tint=desktop_ui::AvatarTint::Neutral,
+  )
+}
+
+fn desktop_person_meta(parent : view::View, title : String, subtitle : String) -> Unit {
+  let _ = parent.box(fn(col : view::View) {
+    let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(1.0))
+    let _ = desktop_label(col, fn() { title }, 13.5, 500, 18.0, fn() { desktop_tokens::theme(col).ink })
+    if subtitle != "" {
+      let _ = desktop_label(col, fn() { subtitle }, 12.0, 400, 16.0, fn() { desktop_tokens::theme(col).ink2 })
+    }
+  })
+}
+
+fn desktop_contacts_dialog(
+  card : view::View,
+  page : Page,
+  search_field : ui::Field,
+  worker : ui::Worker[model::Cmd, model::Ev],
+  open_sheet : (ActiveSheet) -> Unit,
+  on_close : () -> Unit,
+) -> Unit {
+  let _ = as_wide_as_may_be(desktop_ui::SearchField(
+    card,
+    field=search_field,
+    placeholder=say_search_people_hint,
+    label=say_search_people,
+    on_submit=fn(_q : String) { im_submit_search(search_field, worker) },
+  ))
+  let _ = ui::scroll_box(card, fn(sc : view::View) {
+    let _ = sc.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+    // Lookup result
+    sc.switch_by(fn() { page.about([.Friends]).lookup_result }, fn(slot : view::View, res : model::HandleLookupResult) {
+      if !res.found && res.error == "" { return () }
+      let _ = as_wide_as_may_be(desktop_ui::WellGroup(slot, children=fn(group : view::View) {
+        if !res.found {
+          let _ = group.box(fn(row : view::View) {
+            let _ = row.fills_across(view::Live::Is(true)).padding(view::Live::Is((12.0, 10.0, 12.0, 10.0)))
+            let msg = if res.error != "" { res.error } else { say_no_user_found() }
+            let _ = desktop_label(row, fn() { msg }, 13.0, 400, 18.0, fn() { desktop_tokens::theme(row).ink2 }, wrap=true)
+          })
+          return ()
+        }
+        let nm = lookup_display_name(res)
+        let sub = if res.handle != "" { "@\{res.handle}" } else { "" }
+        let cur = page.shown.v
+        let already = is_friend_uid(cur, res.user_id)
+        let pending = has_outgoing_request_uid(cur, res.user_id)
+        let _ = group.box(fn(row : view::View) {
+          let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(10.0)).padding(view::Live::Is((12.0, 9.0, 12.0, 9.0)))
+          desktop_person_avatar(row, nm, size=desktop_ui::AvatarSize::M)
+          desktop_person_meta(row, nm, sub)
+          if already {
+            let _ = desktop_ui::Button(row, label=say_send_message, kind=desktop_ui::ButtonKind::Ink, size=desktop_ui::ButtonSize::S, on_press=fn() {
+              worker.send(model::Cmd::OpenDirectChat(res.user_id))
+              on_close()
+            })
+          } else if pending {
+            let _ = desktop_label(row, say_waiting_accept, 12.0, 400, 16.0, fn() { desktop_tokens::theme(row).ink2 })
+          } else {
+            let _ = desktop_ui::Button(row, label=say_add_friend, kind=desktop_ui::ButtonKind::Ink, size=desktop_ui::ButtonSize::S, on_press=fn() {
+              worker.send(model::Cmd::SendFriendRequest(res.user_id))
+            })
+          }
+        })
+      }))
+    }, contents=true)
+    // Friend requests
+    sc.switch_by(fn() { page.about([.Friends]).friend_requests }, fn(slot : view::View, reqs : Array[model::FriendRequest]) {
+      if reqs.length() == 0 { return () }
+      let _ = slot.box(fn(sec : view::View) {
+        let _ = sec.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+        let _ = desktop_label(sec, say_friend_requests, 12.0, 500, 16.0, fn() { desktop_tokens::theme(sec).ink2 })
+        let _ = as_wide_as_may_be(desktop_ui::WellGroup(sec, children=fn(group : view::View) {
+          for i, req in reqs {
+            if i > 0 { desktop_hrule(group) }
+            let nm = request_display_name(req)
+            let sub = if req.handle != "" { "@\{req.handle}" } else { "" }
+            let _ = group.box(fn(row : view::View) {
+              let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(8.0)).padding(view::Live::Is((12.0, 9.0, 12.0, 9.0)))
+              desktop_person_avatar(row, nm, size=desktop_ui::AvatarSize::M)
+              desktop_person_meta(row, nm, sub)
+              if req.incoming {
+                let _ = desktop_ui::Button(row, label=say_decline, kind=desktop_ui::ButtonKind::Outline, size=desktop_ui::ButtonSize::S, on_press=fn() {
+                  worker.send(model::Cmd::DeclineFriendRequest(req.request_id))
+                })
+                let _ = desktop_ui::Button(row, label=say_accept, kind=desktop_ui::ButtonKind::Ink, size=desktop_ui::ButtonSize::S, on_press=fn() {
+                  worker.send(model::Cmd::AcceptFriendRequest(req.request_id, false))
+                })
+              } else {
+                let _ = desktop_label(row, say_waiting_accept, 12.0, 400, 16.0, fn() { desktop_tokens::theme(row).ink2 })
+              }
+            })
+          }
+        }))
+      })
+    }, contents=true)
+    // Friends list
+    sc.switch_by(fn() { page.about([.Friends]).friends }, fn(slot : view::View, friends : Array[model::FriendPeer]) {
+      let _ = slot.box(fn(sec : view::View) {
+        let _ = sec.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+        let _ = desktop_label(sec, say_contacts_list, 12.0, 500, 16.0, fn() { desktop_tokens::theme(sec).ink2 })
+        if friends.length() == 0 {
+          let _ = desktop_label(sec, say_no_friends_yet, 13.0, 400, 18.0, fn() { desktop_tokens::theme(sec).ink2 }, wrap=true)
+          return ()
+        }
+        let _ = as_wide_as_may_be(desktop_ui::WellGroup(sec, children=fn(group : view::View) {
+          for i, f in friends {
+            if i > 0 { desktop_hrule(group) }
+            let nm = friend_display_label(f)
+            let sub = if f.handle != "" { "@\{f.handle}" } else { "" }
+            let uid = f.user_id
+            let _ = group.box(fn(row : view::View) {
+              let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(8.0)).padding(view::Live::Is((12.0, 7.0, 8.0, 7.0)))
+              let _ = row.box(fn(tap : view::View) {
+                let _ = tap.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+                let _ = desktop_ui::pressable(tap, label=fn() { nm }, value=say_send_message, feel=desktop_ui::PressFeel::Face, hit=36.0, on_press=fn() {
+                  worker.send(model::Cmd::OpenDirectChat(uid))
+                  on_close()
+                })
+                desktop_person_avatar(tap, nm, size=desktop_ui::AvatarSize::M)
+                desktop_person_meta(tap, nm, sub)
+              })
+              let _ = desktop_ui::IconButton(
+                row,
+                icon=invar_icons::user_minus(),
+                label=say_remove_friend,
+                kind=desktop_ui::IconButtonKind::Ghost,
+                size=desktop_ui::IconButtonSize::Compact,
+                on_press=fn() { open_sheet(ActiveSheet::RemoveFriendConfirm(uid)) },
+              )
+            })
+          }
+        }))
+      })
+    }, contents=true)
+  }, fill=false).fills_across(view::Live::Is(true)).max_height(view::Live::By(fn() { Some((card.window_h() - 220.0).max(160.0)) }))
+  // Footer action to create group
+  card.show(fn() { page.about([.Friends]).friends.length() >= 2 }, fn(ft_slot : view::View) {
+    dialog_ends(ft_slot, fn(ft : view::View) {
+      let _ = desktop_ui::Button(ft, label=say_new_group, kind=desktop_ui::ButtonKind::Ink, icon=invar_icons::users(), on_press=fn() {
+        open_sheet(ActiveSheet::NewGroup)
+      })
+    })
+  }, contents=true, at_once=true)
+}
+
+fn desktop_new_group_dialog(
+  card : view::View,
+  page : Page,
+  title_field : ui::Field,
+  picked : signals::Signal[Array[String]],
+  worker : ui::Worker[model::Cmd, model::Ev],
+  on_close : () -> Unit,
+) -> Unit {
+  let friends = page.shown.v.friends
+  desktop_labeled_input(card, say_group_name(), title_field, say_group_name_hint())
+  let _ = desktop_label(card, say_select_members, 12.0, 500, 16.0, fn() { desktop_tokens::theme(card).ink2 })
+  let _ = ui::scroll_box(card, fn(sc : view::View) {
+    let _ = sc.fills_across(view::Live::Is(true))
+    if friends.length() == 0 {
+      let _ = desktop_label(sc, say_no_friends_yet, 13.0, 400, 18.0, fn() { desktop_tokens::theme(sc).ink2 }, wrap=true)
+      return ()
+    }
+    let _ = as_wide_as_may_be(desktop_ui::WellGroup(sc, children=fn(group : view::View) {
+      for i, f in friends {
+        if i > 0 { desktop_hrule(group) }
+        let nm = friend_display_label(f)
+        let sub = if f.handle != "" { "@\{f.handle}" } else { "" }
+        let uid = f.user_id
+        let _ = group.box(fn(row : view::View) {
+          let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(10.0)).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+          let _ = desktop_ui::Checkbox(
+            row,
+            label=fn() { nm },
+            checked=fn() { im_has_uid(picked.get(), uid) },
+            on_change=fn(_checked : Bool) { im_toggle_uid(picked, uid) },
+            words=false,
+          )
+          desktop_person_avatar(row, nm, size=desktop_ui::AvatarSize::S)
+          desktop_person_meta(row, nm, sub)
+        })
+      }
+    }))
+  }, fill=false).fills_across(view::Live::Is(true)).max_height(view::Live::By(fn() { Some((card.window_h() - 280.0).max(140.0)) }))
+  dialog_ends(card, fn(ft : view::View) {
+    let _ = desktop_ui::Button(ft, label=say_cancel, kind=desktop_ui::ButtonKind::Outline, on_press=on_close)
+    let _ = desktop_ui::Button(
+      ft,
+      label=fn() { say_create_group_count(picked.get().length()) },
+      kind=desktop_ui::ButtonKind::Ink,
+      disabled=fn() { let n = picked.get().length(); n < 2 || n > 99 },
+      on_press=fn() {
+        let ids = picked.untracked()
+        if ids.length() < 2 || ids.length() > 99 { return () }
+        let title = title_field.text().trim().to_string()
+        worker.send(model::Cmd::CreateGroupChat(title, ids.to_imm()))
+        title_field.set("")
+        picked.set([])
+        on_close()
+      },
+    )
+  })
+}
+
+fn desktop_group_info_dialog(
+  card : view::View,
+  page : Page,
+  cid : String,
+  title_field : ui::Field,
+  invite_picked : signals::Signal[Array[String]],
+  worker : ui::Worker[model::Cmd, model::Ev],
+  open_sheet : (ActiveSheet) -> Unit,
+  on_close : () -> Unit,
+) -> Unit {
+  let cur = page.shown.v
+  guard model::find_channel(cur, cid) is Some(ch) else {
+    let _ = desktop_label(card, say_unnamed_group, 13.0, 400, 18.0, fn() { desktop_tokens::theme(card).ink2 })
+    return ()
+  }
+  let is_owner = ch.made_by_me
+  let active_people = active_group_people(ch)
+  if is_owner {
+    let save_title = fn() {
+      let next = title_field.text().trim().to_string()
+      if next == "" { return () }
+      worker.send(model::Cmd::RenameChannel(cid, next))
+      on_close()
+    }
+    let _ = card.box(fn(trow : view::View) {
+      let _ = trow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(8.0))
+      let _ = trow.box(fn(wrap : view::View) {
+        let _ = wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        desktop_labeled_input(wrap, say_group_name(), title_field, say_group_name_hint())
+      })
+      let _ = desktop_ui::Button(
+        trow,
+        label=say_save_short,
+        kind=desktop_ui::ButtonKind::Ink,
+        size=desktop_ui::ButtonSize::S,
+        disabled=fn() {
+          let next = title_field.text().trim().to_string()
+          next == "" || next == ch.channel_name.trim().to_string()
+        },
+        on_press=save_title,
+      ).margin(view::Live::Is((0.0, 0.0, 0.0, 2.0)))
+    })
+  } else {
+    let _ = desktop_label(card, fn() { chat_called(cur, ch) }, 15.0, 600, 20.0, fn() { desktop_tokens::theme(card).ink })
+  }
+  let _ = ui::scroll_box(card, fn(sc : view::View) {
+    let _ = sc.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+    let _ = sc.box(fn(sec : view::View) {
+      let _ = sec.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+      let _ = desktop_label(sec, fn() { "\{say_group_members()} (\{active_people.length()})" }, 12.0, 500, 16.0, fn() { desktop_tokens::theme(sec).ink2 })
+      let _ = as_wide_as_may_be(desktop_ui::WellGroup(sec, children=fn(group : view::View) {
+        for i, p in active_people {
+          if i > 0 { desktop_hrule(group) }
+          let nm = if p.name.trim().to_string() != "" { p.name } else if p.me { say_me() } else { p.user_id }
+          let is_person_owner = is_owner && p.me
+          let sub = if is_person_owner { say_group_owner() } else { "" }
+          let uid = p.user_id
+          let _ = group.box(fn(row : view::View) {
+            let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(10.0)).padding(view::Live::Is((12.0, 8.0, 10.0, 8.0)))
+            desktop_person_avatar(row, nm, size=desktop_ui::AvatarSize::S)
+            desktop_person_meta(row, nm, sub)
+            if is_owner && !p.me {
+              let _ = desktop_ui::Button(
+                row,
+                label=say_remove_member_short,
+                kind=desktop_ui::ButtonKind::Ghost,
+                size=desktop_ui::ButtonSize::S,
+                on_press=fn() { open_sheet(ActiveSheet::RemoveMemberConfirm(cid, uid)) },
+              )
+            }
+          })
+        }
+      }))
+    })
+    let candidates = non_member_friends(cur, ch)
+    if candidates.length() > 0 {
+      let _ = sc.box(fn(sec : view::View) {
+        let _ = sec.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+        let _ = desktop_label(sec, say_invite_friends, 12.0, 500, 16.0, fn() { desktop_tokens::theme(sec).ink2 })
+        let _ = as_wide_as_may_be(desktop_ui::WellGroup(sec, children=fn(group : view::View) {
+          for i, f in candidates {
+            if i > 0 { desktop_hrule(group) }
+            let nm = friend_display_label(f)
+            let sub = if f.handle != "" { "@\{f.handle}" } else { "" }
+            let uid = f.user_id
+            let _ = group.box(fn(row : view::View) {
+              let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(10.0)).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+              let _ = desktop_ui::Checkbox(
+                row,
+                label=fn() { nm },
+                checked=fn() { im_has_uid(invite_picked.get(), uid) },
+                on_change=fn(_checked : Bool) { im_toggle_uid(invite_picked, uid) },
+                words=false,
+              )
+              desktop_person_avatar(row, nm, size=desktop_ui::AvatarSize::S)
+              desktop_person_meta(row, nm, sub)
+            })
+          }
+        }))
+        let _ = sec.box(fn(inv_row : view::View) {
+          let _ = inv_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+          let _ = desktop_ui::Button(
+            inv_row,
+            label=fn() {
+              let n = invite_picked.get().length()
+              if n > 0 { "\{say_invite()} (\{n})" } else { say_invite() }
+            },
+            kind=desktop_ui::ButtonKind::Outline,
+            size=desktop_ui::ButtonSize::S,
+            disabled=fn() { invite_picked.get().length() == 0 },
+            on_press=fn() {
+              let ids = invite_picked.untracked()
+              if ids.length() == 0 { return () }
+              worker.send(model::Cmd::AddGroupMembers(cid, ids.to_imm()))
+              invite_picked.set([])
+            },
+          ).shrink(view::Live::Is(0.0))
+        })
+      })
+    }
+  }, fill=false).fills_across(view::Live::Is(true)).max_height(view::Live::By(fn() { Some((card.window_h() - 260.0).max(160.0)) }))
+  dialog_ends(card, fn(ft : view::View) {
+    let _ = desktop_ui::Button(ft, label=say_close, kind=desktop_ui::ButtonKind::Outline, on_press=on_close)
+    let _ = desktop_ui::Button(ft, label=say_leave_group, kind=desktop_ui::ButtonKind::Destructive, on_press=fn() {
+      open_sheet(ActiveSheet::LeaveConfirm(cid))
+    })
+  })
+}
