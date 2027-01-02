@@ -22,6 +22,8 @@ export function chatWords(lang) {
     missingChats: tr("另一台设备上的聊天还没同步到这里。", "另一台裝置上的聊天還沒同步到這裡。", "Chats from another device haven’t synced here yet.", "ほかの端末のチャットがまだこの端末に同期されていません。", "다른 기기의 대화가 아직 이 기기에 동기화되지 않았어요."),
     signingIn: tr("正在登录…", "正在登入…", "Signing in…", "サインインしています…", "로그인하는 중…"),
     signDraft: tr("登录会离开此页，请先处理没发的消息和没保存的修改。", "登入會離開此頁，請先處理沒送出的訊息和沒儲存的修改。", "Signing in leaves this page. Finish any unsent messages and unsaved changes first.", "ログインするとこのページを離れます。未送信のメッセージや未保存の変更を先に確認してください。", "로그인하면 이 페이지를 벗어나요. 보내지 않은 메시지와 저장하지 않은 변경 사항을 먼저 확인해 주세요."),
+    goSee: tr("去看看", "去看看", "View", "見る", "보기"),
+    hasDraftIn: tr("「{}」还有未发草稿。", "「{}」還有未發草稿。", "Unsent draft in “{}”. ", "「{}」に未送信の下書きがあります。", "‘{}’에 보내지 않은 초안이 있어요. "),
     pairUpdate: tr("页面有新版本", "頁面有新版本", "A new version is available", "新しいバージョンがあります", "새 버전이 있어요"),
     pairDraft: tr("还有没发出的内容，处理好再扫码。", "還有沒送出的內容，處理好再掃碼。", "You have unsent messages or drafts. Finish with them before scanning again.", "未送信の内容があります。確認してからもう一度スキャンしてください。", "아직 보내지 않은 내용이 있어요. 확인한 후 다시 스캔하세요."),
     pairAgain: tr("页面已更新，请再扫一次码", "頁面已更新，請再掃一次碼", "The page has changed. Scan the code again.", "ページが更新されました。もう一度コードをスキャンしてください。", "페이지가 업데이트됐어요. 코드를 다시 스캔하세요."),

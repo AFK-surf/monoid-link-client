@@ -1593,6 +1593,25 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
   const unsent = () => !!draftSpot();
   const tr5 = m => m[lang] || m.en;
+  function draftWarn(spot) {
+    const other = spot && spot !== true && (spot !== state.fresh || state.current !== state.fresh);
+    const p = element(
+      "p",
+      other ? w.hasDraftIn.replace("{}", spot === state.fresh ? w.newChat : roomName(spot, w)) + w.signDraft : w.signDraft,
+    );
+    p.id = "sign-draft";
+    p.setAttribute("role", "alert");
+    if (other) {
+      const go = button(w.goSee, () => {
+        dismiss();
+        select(spot);
+        composer.focus({ preventScroll: true });
+      });
+      go.id = "sign-draft-go";
+      p.append(" ", go);
+    }
+    return p;
+  }
   function startSignIn(click) {
     if (!state.sign || state.ring || state.mode !== "ready" || state.clearing || state.joining ||
         (click && (!sign.isConnected || state.pair)) ||
@@ -1604,11 +1623,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (spot || nameDirty) {
       if (dialog.open) {
         if (!byId("sign-draft")) {
-          withSheets(s => {
-            if (!dialog.open || byId("sign-draft")) return;
-            const f = body.querySelector("input");
-            body.insertBefore(s.draftWarn(nameDirty && !spot ? null : spot), f ? sign : body.querySelector("button"));
-          }, { handlesMissing: true, onFail: () => tell(w.signDraft) });
+          body.insertBefore(draftWarn(nameDirty && !spot ? null : spot), field ? sign : body.querySelector("button"));
         }
       } else tell(w.signDraft);
       return false;
@@ -2873,7 +2888,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     loadComma, loadSheet, missing, command, clear, disconnected, historyLevel,
     panel, answer, quietFocus, dismiss, profile, root, list, rows, composer,
     encoder, phone, get, select, tell, icon, requestInvite, modalList, writable,
-    closePanel, sheet, draftSpot, unsent, showStart, install, clearRing,
+    closePanel, sheet, draftSpot, draftWarn, unsent, showStart, install, clearRing,
     startSignIn, offerRefresh, copyLocalAi, clearMeetingLoadError,
     av: () => currentAvatar,
     pm: (...a) => (a.length ? (privacyMark = a[0]) : privacyMark),
