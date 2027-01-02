@@ -1,6 +1,6 @@
-import { avatar as makeAvatar, avatarFor, icon, robot } from "./avatar.mjs";
-import { inline, markdown } from "./markdown.mjs";
-import { meetingEventText } from "./rooms.mjs";
+import { batch, effect, signal } from "@preact/signals-core";
+import { avatar as makeAvatar, avatarFor } from "./avatar.mjs";
+import { mountJumpButton, renderWindow, unmountHost } from "./messages-view.jsx";
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -9,26 +9,11 @@ function el(tag, cls, text) {
   return node;
 }
 
-function button(label, action, cls) {
-  const node = el("button", cls, label);
-  node.type = "button";
-  node.onclick = action;
-  return node;
-}
-
-// Invar arrow (MIT, © 2026 AFK-surf contributors).
-function jumpButton(label, action) {
-  const b = button("", action, "msg-icon");
-  b.setAttribute("aria-label", label);
-  b.title = label;
-  b.append(icon("M12 4.3v15.4m-5.9-6 5.9 6 5.9-6"));
-  return b;
-}
-
 // One normal-flow window between two spacers. Each row stores its measured
 // height and the Fenwick sum ending there, so an edit or seek costs O(log n).
+// Rendering of the visible slice is delegated to Preact + Signals.
 class Transcript {
-  constructor(label, draw, schedule, setup) {
+  constructor(label, drawItem, schedule, setup) {
     this.rows = [];
     this.index = new Map();
     this.mounted = new Map();
@@ -39,7 +24,11 @@ class Transcript {
     this.top = 0;
     this.extent = 0; // Height to follow, excluding animation.
     this.pastEnd = 0;
-    this.draw = draw;
+    this.drawItem = drawItem;
+    this.beforeH = signal(0);
+    this.afterH = signal(0);
+    this.extentSig = signal(0);
+    this.awaySig = signal(false);
     this.view = el("div", "msg-scroll");
     this.view.setAttribute("role", "region");
     this.view.setAttribute("aria-label", label);
@@ -50,18 +39,35 @@ class Transcript {
     this.limit = el("div", "msg-scroll-limit");
     this.limit.inert = true;
     this.view.append(this.before, this.body, this.after, this.limit);
+    this.stopEffects = effect(() => {
+      this.before.style.height = this.beforeH.value + "px";
+      this.after.style.height = this.afterH.value + "px";
+      this.limit.style.setProperty("--extent", this.extentSig.value + "px");
+    });
     this.setup = setup;
     if (setup) this.view.append(setup);
-    this.view.onkeydown = e => {
-      if ((e.key !== "Home" && e.key !== "End") || e.target !== this.view || e.defaultPrevented ||
-          e.isComposing || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !getSelection()?.isCollapsed) return;
+    this.view.onkeydown = (e) => {
+      if (
+        (e.key !== "Home" && e.key !== "End") ||
+        e.target !== this.view ||
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.shiftKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.metaKey ||
+        !getSelection()?.isCollapsed
+      )
+        return;
       // Native key scrolling targets the estimated height. Keep the logical
       // edge through measurement, just like a jump to the latest message.
       e.preventDefault();
       this.toEdge(e.key);
       schedule();
     };
-    this.view.onscroll = () => { if (this.readScroll()) schedule(); };
+    this.view.onscroll = () => {
+      if (this.readScroll()) schedule();
+    };
     this.observer = new ResizeObserver(schedule);
     this.observer.observe(this.view);
     this.observer.observe(this.body);
@@ -107,7 +113,7 @@ class Transcript {
     for (let i = at.i; i < previous.length; i++) {
       const { key, h } = previous[i];
       if (this.index.has(key)) {
-        const visible = -offset < this.view.clientHeight * .8;
+        const visible = -offset < this.view.clientHeight * 0.8;
         this.reading = { key, i: this.index.get(key), offset: visible ? offset : 0 };
         return;
       }
@@ -141,7 +147,7 @@ class Transcript {
     if (this.reading || this.pastEnd || this.view.scrollTop !== this.top) return;
     const h = this.view.clientHeight;
     const end = this.followHeight(h, this.setup?.offsetHeight ?? 0) - h;
-    if (!h || end <= this.top + .5) return;
+    if (!h || end <= this.top + 0.5) return;
     this.view.scrollTop = end;
     this.top = this.view.scrollTop;
     this.limit.scrollTop = this.top;
@@ -155,74 +161,80 @@ class Transcript {
     this.top = scrollTop;
     this.pastEnd = Math.max(0, scrollTop - Math.max(0, Math.round(bottom - clientHeight)));
     const i = this.first(scrollTop);
-    this.reading = i < this.rows.length && bottom - clientHeight - scrollTop > 2
-      ? { key: this.rows[i].key, offset: scrollTop - this.height(i), i } : null;
+    this.reading =
+      i < this.rows.length && bottom - clientHeight - scrollTop > 2
+        ? { key: this.rows[i].key, offset: scrollTop - this.height(i), i }
+        : null;
   }
 
   toEdge(key) {
     this.top = this.view.scrollTop;
     this.pastEnd = 0;
-    this.reading = key === "Home" && this.rows.length
-      ? { key: this.rows[0].key, offset: 0, i: 0 } : null;
+    this.reading = key === "Home" && this.rows.length ? { key: this.rows[0].key, offset: 0, i: 0 } : null;
   }
 
   get away() {
     return this.extent - this.view.clientHeight - this.view.scrollTop > 64;
   }
 
-  // Reuse nodes in place. In particular, an unrelated arrival must not
-  // disturb a native text selection or a focused button.
+  // Render the visible window declaratively via Preact, reusing mounted DOM
+  // nodes by key so selections, focus, and animations are never disturbed.
   window(start, end) {
-    const keep = new Map();
-    const fit = [];
-    // Reflow at the normal cap when changing width, font size or orientation.
     const board = this.view.closest(".msg-board");
     const shape = this.view.clientWidth + board.className + getComputedStyle(board).fontSize;
+    const nextMounted = new Map();
+    const items = [];
+    const onMountRow = (key, node, row, item) => {
+      nextMounted.set(key, node);
+      node.styleKey = item.styleKey;
+      node.time = row.time;
+      const m = row.message;
+      node.message = { ...m, note: { ...m.note }, state: { ...m.state } };
+    };
+    const needFit = new Set();
+
     for (let i = start; i < end; i++) {
       const row = this.rows[i];
-      const old = this.mounted.get(row.key);
-      const node = this.draw(row, old);
-      node.classList.toggle("msg-first", i === 0);
-      node.classList.toggle("msg-last", i === this.rows.length - 1);
-      node.classList.toggle("msg-continued", row.continued);
-      if (node !== old || this.shape !== shape) {
-        const bubble = node.querySelector(".msg-bubble");
-        if (bubble) {
-          bubble.style.width = "";
-          fit.push(bubble);
-        }
-      }
-      keep.set(row.key, node);
+      const oldNode = this.mounted.get(row.key);
+      const item = this.drawItem(row, oldNode, i === 0, i === this.rows.length - 1, onMountRow);
+      if (!oldNode || this.shape !== shape || item.refit) needFit.add(row.key);
+      items.push(item);
     }
-    for (const [key, node] of this.mounted) {
-      if (keep.get(key) !== node) node.remove();
+
+    renderWindow(items, this.body);
+    this.mounted = nextMounted;
+
+    // Reflow multiline bubbles only when newly mounted or shape changed.
+    const fit = [];
+    for (const key of needFit) {
+      const node = this.mounted.get(key);
+      const bubble = node?.querySelector(".msg-bubble");
+      if (bubble) {
+        bubble.style.width = "";
+        fit.push(bubble);
+      }
     }
     this.shape = shape;
-    this.mounted = keep;
-    let next = this.body.firstChild;
-    for (const node of keep.values()) {
-      if (next !== node) this.body.insertBefore(node, next);
-      else next = next.nextSibling;
-    }
-    // Balanced wrapping shortens lines without shrinking their container.
-    // The inline span bounds all lines, including embedded links. Batch the
-    // geometry reads, then shrink only new or resized multiline bubbles.
-    const widths = fit.map(b => {
+
+    // Batch geometry reads before writing widths to avoid layout thrashing.
+    const widths = fit.map((b) => {
       const words = b.querySelector(".msg-words");
       return words.getClientRects().length > 1 ? Math.ceil(words.getBoundingClientRect().width) : 0;
     });
     for (let j = 0; j < fit.length; j++) {
       if (widths[j]) fit[j].style.width = `calc(${widths[j]}px + 2 * var(--msg-inset))`;
     }
-    let i = start;
-    for (const node of keep.values()) {
+
+    for (let i = start; i < end; i++) {
+      const row = this.rows[i];
+      const node = this.mounted.get(row.key);
+      if (!node) continue;
       const h = node.getBoundingClientRect().height;
-      const delta = h - this.rows[i].h;
+      const delta = h - row.h;
       if (delta && h > 0) {
-        this.rows[i].h = h;
+        row.h = h;
         for (let j = i + 1; j <= this.rows.length; j += j & -j) this.rows[j - 1].sum += delta;
       }
-      i++;
     }
   }
 
@@ -241,7 +253,8 @@ class Transcript {
       const i = this.index.get(anchor.key) ?? Math.min(anchor.i, this.rows.length);
       return Math.max(0, Math.min(end, this.height(i) + Math.min(anchor.offset, this.rows[i]?.h ?? 0)));
     };
-    let start = 0, end = 0;
+    let start = 0,
+      end = 0;
     // If estimates were too large, fill the viewport after measuring. The
     // destination is mounted directly, even when it is thousands of rows away.
     do {
@@ -249,14 +262,15 @@ class Transcript {
       start = this.first(y - h);
       end = Math.min(this.rows.length, this.first(y + h * 2) + 1);
       this.window(start, end);
-    } while (this.height(start) > position() ||
-      (end < this.rows.length && this.height(end) < position() + h));
+    } while (this.height(start) > position() || (end < this.rows.length && this.height(end) < position() + h));
     this.extent = this.followHeight(h, tail);
-    this.before.style.height = this.height(start) + "px";
-    this.after.style.height = this.height() - this.height(end) + "px";
-    this.limit.style.setProperty("--extent", this.extent + "px");
+    batch(() => {
+      this.beforeH.value = this.height(start);
+      this.afterH.value = this.height() - this.height(end);
+      this.extentSig.value = this.extent;
+    });
     const top = position();
-    if (Math.abs(this.view.scrollTop - top) > .5) this.view.scrollTop = top;
+    if (Math.abs(this.view.scrollTop - top) > 0.5) this.view.scrollTop = top;
     const limit = this.extent - h;
     if (!anchor || !this.index.has(anchor.key) || top <= 0 || limit - top <= 2) this.remember();
     else {
@@ -264,19 +278,16 @@ class Transcript {
       anchor.i = this.index.get(anchor.key);
     }
     if (!this.reading) this.limit.scrollTop = this.top;
+    this.awaySig.value = this.away;
   }
 
   dispose() {
+    this.stopEffects?.();
     this.observer.disconnect();
     this.view.onkeydown = null;
     this.view.onscroll = null;
+    renderWindow(null, this.body);
   }
-}
-
-function bubble(body) {
-  const words = el("span", "msg-words");
-  inline(words, body);
-  return speechBubble(words);
 }
 
 export function speechBubble(words, tag = "span") {
@@ -286,8 +297,7 @@ export function speechBubble(words, tag = "span") {
 }
 
 function event(m) {
-  return m.speaker_role === "SystemNote" || (m.row != null && m.row !== "0") ||
-    (m.note && m.note.t !== "Said");
+  return m.speaker_role === "SystemNote" || (m.row != null && m.row !== "0") || (m.note && m.note.t !== "Said");
 }
 
 // A failed or paused send still needs its explanation and controls in the transcript.
@@ -313,76 +323,55 @@ export function showAgentName(node, name, link) {
 
 function unchanged(node, row, style) {
   if (!node || node.styleKey !== style || node.time !== row.time) return false;
-  const a = node.message, b = row.message;
-  return a.mine === b.mine && a.agent === b.agent && a.author === b.author &&
-    a.shown_body === b.shown_body && a.sent_at_ms === b.sent_at_ms &&
-    a.note?.t === b.note?.t && a.note?.text === b.note?.text &&
-    a.can_retry === b.can_retry && a.can_discard === b.can_discard && a.placed === b.placed &&
-    a.state?.t === b.state?.t && a.state?.text === b.state?.text;
-}
-
-function slot(row, style, cls) {
-  const node = el("div", "msg-row " + cls);
-  remember(node, row, style);
-  const m = row.message;
-  if (m.mine || m.req_id != null) node.classList.add("msg-mine");
-  return node;
-}
-
-function remember(node, row, style) {
-  node.styleKey = style;
-  node.time = row.time;
-  const m = row.message;
-  // Only mounted rows snapshot display fields. A pending object can receive
-  // a new send state in place while the button is on screen.
-  node.message = { ...m, note: { ...m.note }, state: { ...m.state } };
-  if (m.seq != null) {
-    node.dataset.seq = m.seq;
-    node.dataset.row = m.row ?? "0";
-  }
-}
-
-// The transcript has matched the row by request, never by its contents. Check the
-// visible fields only to decide whether its text and button can stay mounted.
-function sameRemark(a, b) {
-  return a.mine === b.mine && a.author === b.author && a.shown_body === b.shown_body;
+  const a = node.message,
+    b = row.message;
+  return (
+    a.mine === b.mine &&
+    a.agent === b.agent &&
+    a.author === b.author &&
+    a.shown_body === b.shown_body &&
+    a.sent_at_ms === b.sent_at_ms &&
+    a.note?.t === b.note?.t &&
+    a.note?.text === b.note?.text &&
+    a.can_retry === b.can_retry &&
+    a.can_discard === b.can_discard &&
+    a.placed === b.placed &&
+    a.state?.t === b.state?.t &&
+    a.state?.text === b.state?.text
+  );
 }
 
 export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvatar, myAvatar, words: w }) {
-  const { history: historyLabel, latest: latestLabel,
-    copy: copyLabel, notSent, discard, resend: retry } = w;
+  const { history: historyLabel, latest: latestLabel } = w;
   const saved = new Map();
   let room;
-
-  function copyButton(text) {
-    const b = button(copyLabel, async () => {
-      let ok = false;
-      try { ok = await copy(text); } catch { /* The browser refused the copy. */ }
-      if (ok === null) return; // Another press or a different chat took over.
-      b.textContent = ok ? w.copied : w.copyFailed;
-      b.onblur = () => { b.textContent = copyLabel; };
-    });
-    return b;
-  }
 
   function open(id) {
     const board = el("div", "msg-board");
     const center = el("div", "msg-center");
-    const back = jumpButton(latestLabel, latest);
-    const main = new Transcript(historyLabel, message, schedule, setup);
-    center.append(main.view, back);
+    const main = new Transcript(historyLabel, drawItem, schedule, setup);
+    const backHost = el("div");
+    const backNode = mountJumpButton(latestLabel, latest, backHost);
+    const stopAway = effect(() => {
+      backNode.hidden = !main.awaySig.value;
+    });
+    // Keep jump button as direct child of .msg-center to match CSS selector `.msg-center > .msg-icon`.
+    center.append(main.view, backNode);
     board.append(center);
     root.replaceChildren(board);
+
     let state, source, frame, folded, dirty;
     const arrivals = new Set();
-    let sent = 0, last = 0, told = 0;
+    let sent = 0,
+      last = 0,
+      told = 0;
     const opened = Date.now();
     const zone = new Date().getTimezoneOffset() * 60000;
-    const day = ms => Math.floor((ms - zone) / 86400000);
+    const day = (ms) => Math.floor((ms - zone) / 86400000);
 
     function schedule(resized) {
       frame ??= requestAnimationFrame(paint);
-      if (resized?.some(entry => entry.target === main.view)) main.followResize();
+      if (resized?.some((entry) => entry.target === main.view)) main.followResize();
     }
 
     function latest() {
@@ -390,112 +379,72 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
       schedule();
     }
 
-    function stamp(node, row) {
-      if (row.time) {
-        const date = new Date(Number(row.message.sent_at_ms));
-        const today = date.toDateString() === new Date().toDateString();
-        const t = date.toLocaleString(lang, {
-          dateStyle: today ? undefined : "medium", timeStyle: "short", hour12: false,
-        });
-        node.prepend(el("time", "", t));
-      }
-    }
+    const getRoomId = () => id;
 
-    function message(row, old) {
+    function drawItem(row, oldNode, first, lastRow, onMountRow) {
       const { key, message: m } = row;
       if (m.working) {
-        if (unchanged(old, row, "working")) return old;
-        const node = slot(row, "working", "msg-working");
-        node.setAttribute("aria-hidden", "true");
-        const label = el("bdi");
-        showAgentName(label, m.author, m.link);
-        node.append(label);
-        return node;
+        return {
+          row,
+          first,
+          last: lastRow,
+          continued: row.continued,
+          isNew: false,
+          waiting: false,
+          ended: false,
+          author: m.author,
+          roomId: id,
+          getRoomId,
+          peerAvatarIdx: state.peerAvatar ?? avatarFor(id),
+          lang,
+          words: w,
+          send,
+          copy,
+          makeAvatar: avatar,
+          myAvatar,
+          styleKey: "working",
+          refit: false,
+          onMountRow,
+        };
       }
       const pending = m.req_id != null;
       // The waiting hint belongs only under the last outgoing message.
-      const waiting = pending && !state.ended && m.state.t === "WaitsForPeer" &&
+      const waiting =
+        pending &&
+        !state.ended &&
+        m.state.t === "WaitsForPeer" &&
         (state.hasAgents || m.req_id !== state.unsent.at(-1)?.req_id);
       const inFlight = pending && !state.ended && sending(m);
-      const style = pending && !inFlight ? (waiting ? "waiting" : state.ended) : "";
-      if (unchanged(old, row, style)) {
-        if (m.receipt && !old.message.receipt) {
-          old.message.receipt = m.receipt;
-          old.classList.remove("msg-new");
-        }
-        return old;
-      }
-      // A receipt can precede the history by several frames. Keep native
-      // selection and keyboard focus while the time and send hint change.
-      if (!state.ended && old?.message.req_id != null && old.styleKey === style && sending(old.message) &&
-          (inFlight || (m.receipt && !m.agent && !event(m))) && sameRemark(old.message, m)) {
-        if (old.time !== row.time || (row.time && old.message.sent_at_ms !== m.sent_at_ms)) {
-          old.querySelector("time")?.remove();
-          stamp(old, row);
-        }
-        if (m.placed || m.receipt) {
-          old.querySelector(".msg-sending")?.remove();
-        } else if (!old.querySelector(".msg-status")) {
-          delivery(old, m, waiting);
-        }
-        remember(old, row, style);
-        return old;
-      }
-      const node = slot(row, style, event(m) ? "msg-note" : m.agent ? "msg-agent" : "msg-human");
-      if (arrivals.has(key)) node.classList.add("msg-new");
-      if (event(m)) {
-        node.textContent = meetingEventText(m, w) || m.note?.text || m.shown_body || "";
-        return node;
-      }
+      const styleKey = pending && !inFlight ? (waiting ? "waiting" : state.ended) : "";
+      const isSame = unchanged(oldNode, row, styleKey);
       const author = m.author || (m.mine || pending ? state.me : state.peer);
-      node.setAttribute("role", "group");
-      if (author) node.setAttribute("aria-label", author);
-      stamp(node, row);
-      if (m.agent) {
-        const badge = el("span", "ai-avatar");
-        badge.append(robot());
-        const label = el("div", "msg-author", author);
-        label.prepend(badge);
-        const text = el("div", "msg-body");
-        markdown(text, m.shown_body, copyButton);
-        node.append(label, text);
-      } else {
-        const line = el("div", "msg-line");
-        const mine = m.mine || pending;
-        const face = mine && myAvatar ? myAvatar() : avatar(mine ? avatarFor("guest") : state.peerAvatar ?? avatarFor(id));
-        if (!mine) face.classList.add("peer-face");
-        line.append(face, bubble(m.shown_body));
-        node.append(line);
-        if (pending && !m.placed) delivery(node, m, waiting);
+      const clearedNew = isSame && m.receipt && !oldNode.message.receipt;
+      if (clearedNew) {
+        oldNode.message.receipt = m.receipt;
+        oldNode.classList.remove("msg-new");
       }
-      return node;
-    }
-
-    // Retry may outlive the provisional room id. Read this board’s current id at click time.
-    function delivery(node, m, hideHint) {
-      const ended = state.ended;
-      const phase = m.state.t;
-      const action = (label, t) => button(label, e => send({ t, a: [id, m.req_id] }, e));
-      const status = el("div", "msg-status", m.state.text);
-      const controls = el("div", "msg-actions");
-      let forget = discard;
-      if (phase === "Unsure") {
-        forget = w.forget;
-      } else if (ended) {
-        status.textContent = notSent;
-        controls.append(copyButton(m.shown_body));
-        forget = w.deleteMsg;
-      } else if (phase === "WaitsForPeer") {
-        status.textContent ||= w.later;
-      } else if (phase === "NotSent") {
-        status.textContent ||= notSent;
-      } else if (phase === "Sending") {
-        status.classList.add("msg-sending");
-      }
-      if (m.can_discard) controls.append(action(forget, "DiscardPendingSend"));
-      if (m.can_retry && !ended) controls.append(action(retry, "SendAgain"));
-      if (status.textContent && !hideHint) node.append(status);
-      if (controls.childElementCount) node.append(controls);
+      return {
+        row,
+        first,
+        last: lastRow,
+        continued: row.continued,
+        isNew: isSame ? !clearedNew && oldNode.classList.contains("msg-new") : arrivals.has(key),
+        waiting,
+        ended: state.ended,
+        author,
+        roomId: id,
+        getRoomId,
+        peerAvatarIdx: state.peerAvatar ?? avatarFor(id),
+        lang,
+        words: w,
+        send,
+        copy,
+        makeAvatar: avatar,
+        myAvatar,
+        styleKey,
+        refit: !isSame,
+        onMountRow,
+      };
     }
 
     function append(m) {
@@ -503,21 +452,29 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
       let time = false;
       if (!event(m) && ms > 0 && ms <= 8640000000000000) {
         const gap = last ? ms - last : opened - ms;
-        time = (gap >= 300000 && (last ? ms - told : gap) >= 1800000) ||
-          day(last || opened) !== day(ms);
+        time = (gap >= 300000 && (last ? ms - told : gap) >= 1800000) || day(last || opened) !== day(ms);
         if (time || !last) told = ms;
         last = ms;
       }
       const previous = main.rows.at(-1);
       const prev = previous?.message;
-      const continued = !time && prev && !event(prev) && !event(m) && m.agent === prev.agent &&
-        m.mine === prev.mine && (!m.agent || m.author === prev.author) && ms - Number(prev.sent_at_ms) < 300000;
+      const continued =
+        !time &&
+        prev &&
+        !event(prev) &&
+        !event(m) &&
+        m.agent === prev.agent &&
+        m.mine === prev.mine &&
+        (!m.agent || m.author === prev.author) &&
+        ms - Number(prev.sent_at_ms) < 300000;
       main.push(keyOf(m), m, time, continued);
     }
 
     // Positions and the input cursor count every row, including suppressed
     // ones. Everything downstream (including folding) uses visible rows only.
-    let consumed = 0, revision, newest;
+    let consumed = 0,
+      revision,
+      newest;
     function project() {
       const { messages, unsent = [] } = state;
       const snapshot = messages !== source;
@@ -560,7 +517,8 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
       source = messages;
       revision = state.revision;
       // A pending timestamp must not affect the next confirmed message.
-      const lastSent = last, lastShown = told;
+      const lastSent = last,
+        lastShown = told;
       for (const u of unsent) {
         // Its message can arrive between the draw that listed it and this paint.
         if (main.index.has(keyOf(u)) || (u.placed && main.index.has(u.placed + ":0"))) continue;
@@ -588,23 +546,19 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
       dirty = false;
       main.paint();
       arrivals.clear();
-      back.hidden = !main.away;
     }
 
     return {
-      get id() { return id; },
-      identify(value) { id = value; },
+      get id() {
+        return id;
+      },
+      identify(value) {
+        id = value;
+      },
       latest,
       show(next, sync) {
         // Fill the new board immediately when a provisional room gets its id.
         const now = !state || sync;
-        if (state && next.peerAvatar !== state.peerAvatar) {
-          for (const face of board.querySelectorAll(".peer-face")) {
-            const replacement = avatar(next.peerAvatar ?? avatarFor(id));
-            replacement.classList.add("peer-face");
-            face.replaceWith(replacement);
-          }
-        }
         state = next;
         dirty = true;
         if (now) {
@@ -615,6 +569,9 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
       close() {
         if (main.rows.length) saved.set(id, main.reading);
         main.dispose();
+        stopAway();
+        unmountHost(backHost);
+        backNode.remove();
         cancelAnimationFrame(frame);
         board.remove();
       },
@@ -632,7 +589,9 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
     hide: clear,
     // The first send can receive a room id while a finger is holding the
     // invitation button. Keep its node and pointer capture on the same board.
-    identify(id) { if (room?.id === "new-chat") room.identify(id); },
+    identify(id) {
+      if (room?.id === "new-chat") room.identify(id);
+    },
     show(next, sync = false) {
       if (next.id !== room?.id) {
         clear();
@@ -640,7 +599,12 @@ export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvat
       }
       room.show(next, sync);
     },
-    latest() { room?.latest(); },
-    clear() { clear(); saved.clear(); },
+    latest() {
+      room?.latest();
+    },
+    clear() {
+      clear();
+      saved.clear();
+    },
   };
 }

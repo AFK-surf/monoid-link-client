@@ -1,4 +1,5 @@
 import { saveAvatar } from "./avatar.mjs";
+import { clearLayoutHint } from "./layout.mjs";
 import { clipboard } from "./clipboard.mjs";
 import { trackClicks } from "./confirmation.mjs";
 import { deviceName } from "./device.mjs";
@@ -173,6 +174,7 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
     confirm.disabled = cancel.disabled = true;
     if (await session?.clear()) {
       saveAvatar(null);
+      clearLayoutHint();
       return location.reload();
     }
     confirm.disabled = cancel.disabled = false;

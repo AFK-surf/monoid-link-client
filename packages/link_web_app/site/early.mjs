@@ -2,7 +2,8 @@
 // same turn, after removing the invitation, without waiting for the DOM.
 import { pickShellLang } from "./locale.mjs";
 import { detectOpenedInSafari, pairingInApp } from "./language.mjs";
-import { placeEditor, sendOnEnter, siteControls } from "./first.mjs";
+import { fillSiteFooter, placeEditor, placeReturning, releaseReturningControls, sendOnEnter, siteControls } from "./first.mjs";
+import { readLayoutHint } from "./layout.mjs";
 
 // A sign-in reply becomes "/" when its address is cleared. Only a
 // navigation to the home page can skip waiting for a full restore.
@@ -32,6 +33,13 @@ let pendingHash = embedded || back !== null ? "" : consumeLink();
 
 // Start the storage check just after consuming the address. It can run
 // alongside the first media query, requests and editor setup.
+const layoutHint = route === "/" && !pendingHash && !embedded && back === null ? readLayoutHint() : null;
+let returning = !!layoutHint?.hasRooms;
+if (returning) {
+  document.documentElement.classList.remove("starting");
+  document.documentElement.classList.add("returning");
+  if (layoutHint.collapsed) document.documentElement.classList.add("sidebar-collapsed");
+}
 const listing = route === "/" && !pendingHash ? noDatabase() : null;
 
 // On a computer even a bare /pair opens a code. Use the same input mode
@@ -66,7 +74,7 @@ function intoEditor(e) {
   if (e.target.id !== "ime") return;
   document.documentElement.classList.remove("checking");
   const root = document.getElementById("app");
-  if (!root.matches(".front, .reserve")) e.target.dataset.touched = "";
+  if (!returning && !root.matches(".front, .reserve")) e.target.dataset.touched = "";
 }
 // The keyboard can start a composition before the module arrives. There
 // won't be another compositionstart when the chat takes over the field.
@@ -163,7 +171,7 @@ async function load(id) {
 function start(retry) {
   // Cached modules can beat both the first frame and the database list.
   // Leave the field where an empty restore will put it, even then.
-  if (document.documentElement.classList.contains("checking")) reserveEditor();
+  if (!returning && document.documentElement.classList.contains("checking")) reserveEditor();
   attempt = -1;
   retry.onclick = null;
   early.abort();
@@ -211,15 +219,48 @@ function editorReady() {
 }
 
 function reserveEditor() {
-  if (first || attempt || location.hash) return;
+  if (returning || first || attempt || location.hash) return;
   const words = headlines();
   if (words) first = placeEditor(words, assets.app, phone, signal);
 }
 
 function revealSite() {
-  if (!attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) {
+  if (!returning && !attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) {
     first?.showSite();
+    parsed.then(() => {
+      const app = document.getElementById("app"), footer = document.getElementById("site");
+      const words = headlines();
+      if (footer && app?.classList.contains("front") && footer.hidden) {
+        if (words) fillSiteFooter(words);
+        footer.inert = true;
+        footer.hidden = false;
+      }
+    });
   }
+}
+
+async function returningVisit() {
+  const emptyCheck = listing?.then(ok => {
+    if (!ok || attempt < 0 || location.hash || !returning) return;
+    returning = false;
+    document.documentElement.classList.remove("returning", "sidebar-collapsed");
+    document.documentElement.classList.add("starting");
+    releaseReturningControls();
+    const list = document.getElementById("chat-list");
+    if (list?.open) list.close();
+    document.getElementById("conversation")?.classList.remove("blank");
+    const title = document.getElementById("blank-title");
+    if (title) title.hidden = true;
+    reserveEditor();
+    revealSite();
+  });
+  await editorReady();
+  if (!returning || attempt || location.hash) { await emptyCheck; return; }
+  const words = headlines();
+  if (words) placeReturning(words, layoutHint.collapsed);
+  await parsed;
+  if (!returning || attempt || location.hash) { await emptyCheck; return; }
+  if (words) placeReturning(words, layoutHint.collapsed);
 }
 
 // Give the database list a chance to arrive before laying out the
@@ -252,5 +293,6 @@ async function firstVisit() {
     html.classList.remove("checking");
   }
 }
-if (listing) firstVisit();
+if (returning) returningVisit();
+else if (listing) firstVisit();
 load(0);

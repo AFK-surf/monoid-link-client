@@ -8,8 +8,48 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after } from "node:test";
+import { fileURLToPath } from "node:url";
+import { transformWithOxc } from "vite-plus";
 
 const source = name => readFile(new URL("../" + name, import.meta.url), "utf8");
+const pkgRoot = fileURLToPath(new URL("../../", import.meta.url));
+const depMap = {
+  "preact": "node_modules/preact/dist/preact.mjs",
+  "preact/jsx-runtime": "node_modules/preact/jsx-runtime/dist/jsxRuntime.mjs",
+  "@preact/signals-core": "node_modules/@preact/signals-core/dist/signals-core.module.js",
+};
+const depReverse = new Map(Object.entries(depMap).map(([spec, rel]) => [spec, "/@deps/" + encodeURIComponent(spec) + ".mjs"]));
+const depCache = new Map();
+const jsxCache = new Map();
+
+export function rewriteImports(code) {
+  return code.replace(
+    /((?:from|import)\s*["'])((?:preact(?:\/hooks|\/jsx-runtime)?|@preact\/signals(?:-core)?))(["'])/g,
+    (match, pre, spec, post) => (depReverse.has(spec) ? pre + depReverse.get(spec) + post : match),
+  );
+}
+
+export async function readDep(url) {
+  const spec = decodeURIComponent(url.slice("/@deps/".length, -4));
+  if (!depMap[spec]) return null;
+  if (!depCache.has(spec)) {
+    const raw = await readFile(join(pkgRoot, depMap[spec]), "utf8");
+    depCache.set(spec, rewriteImports(raw));
+  }
+  return depCache.get(spec);
+}
+
+export async function readJsx(name) {
+  if (!jsxCache.has(name)) {
+    const raw = await source(name);
+    const out = await transformWithOxc(raw, name, {
+      lang: "jsx",
+      jsx: { runtime: "automatic", importSource: "preact" },
+    });
+    jsxCache.set(name, rewriteImports(out.code));
+  }
+  return jsxCache.get(name);
+}
 
 // Share Chrome within one Node process. Every group gets its own browser
 // context, target, CDP session and loopback server, including concurrent tests.
@@ -258,15 +298,27 @@ async function page(t, serve, ui) {
       res.setHeader("Content-Type", "image/webp");
       res.setHeader("Cache-Control", "private, max-age=3600");
       res.end(await readFile(new URL(".." + url, import.meta.url)));
+    } else if (url.startsWith("/@deps/") && url.endsWith(".mjs")) {
+      const content = await readDep(url);
+      if (content === null) return res.writeHead(404).end();
+      res.setHeader("Content-Type", "text/javascript");
+      if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
+      res.end(content);
     } else if (url === "/web/store_core.mjs") {
       res.setHeader("Content-Type", "text/javascript");
       res.end(await source("../web/store_core.mjs"));
+    } else if (/^\/[a-z\d-]+\.jsx$/.test(url)) {
+      res.setHeader("Content-Type", "text/javascript");
+      const content = await readJsx(url.slice(1)).catch(() => null);
+      if (content === null) return res.writeHead(404).end();
+      if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
+      res.end(content);
     } else if (/^\/[a-z\d-]+\.(css|mjs)$/.test(url)) {
       res.setHeader("Content-Type", url.endsWith("css") ? "text/css" : "text/javascript");
       const content = await source(url.slice(1)).catch(() => null);
       if (content === null) return res.writeHead(404).end();
       if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
-      res.end(content);
+      res.end(url.endsWith("mjs") ? rewriteImports(content) : content);
     } else {
       res.writeHead(404).end();
     }

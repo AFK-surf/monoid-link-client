@@ -32,9 +32,10 @@ Two `link_runtime` tests need a running relay. Without `MONOID_LINK_LIVE_E2E_JSO
 
 ### Standalone web page
 
-Use Node 24, esbuild 0.25.12, Binaryen 134.a (`wasm-opt` and `wasm-split` in the same directory) and the pinned Pion compiler. Run from the repository root. Set `CHROME` to a Chrome executable for the browser tests if `google-chrome` is unavailable.
+Use Node 24, `npm ci` inside `packages/link_web_app` (installs locked `vite-plus` / Vite+ with Vite 8, Rolldown, Oxc, Oxlint and Oxfmt), Binaryen 134.a (`wasm-opt` and `wasm-split` in the same directory) and the pinned Pion compiler. Run from the repository root. Set `CHROME` to a Chrome executable for the browser tests if `google-chrome` is unavailable.
 
 ```sh
+(cd packages/link_web_app && npm ci && npm run check)
 node --test --test-concurrency=1 packages/link_web_app/site/*.test.mjs packages/link_web_app/site/tests/*.test.mjs
 node packages/link_web_app/build-dist.mjs --skip-cli
 node --test packages/link_web_app/tests/entry.mjs

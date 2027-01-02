@@ -3271,3 +3271,99 @@ export function mountMeeting({
     getState: () => ({ inCall, collapsed, connecting, micOn, camOn, screenOn, activeRoomId, callId }),
   };
 }
+
+export function roomHasComma(r, roomAIsFn, w) {
+  if (!r) return false;
+  for (const l of r.links.values()) {
+    if (l.is_app_link || l.visible === false || l.state !== "Connected") continue;
+    if (/comma/i.test(`${l.label || ""} ${l.agent_label || ""}`)) return true;
+  }
+  const ais = roomAIsFn(r, w);
+  return [...ais.mine, ...ais.theirs].some(ai => /comma/i.test(`${ai.label || ""} ${ai.product || ""}`));
+}
+
+export function resolveMeetingAvatarIdx({ fromMe = false, senderId = "", speaker = "", pid = "", currentRoom, w, myName, myAvatar, peerNameFn, peerAvatarFn, fallbackAvatar } = {}) {
+  const normSpeaker = String(speaker || "").trim();
+  const myDisp = String(myName || "").trim();
+  if (fromMe || (myDisp && normSpeaker && normSpeaker === myDisp)) return myAvatar ?? 0;
+  const peerDisp = currentRoom ? String(peerNameFn(currentRoom, w) || "").trim() : "";
+  if (
+    currentRoom?.channel?.peer_user_id &&
+    ((senderId && senderId === currentRoom.channel.peer_user_id) || (peerDisp && normSpeaker && normSpeaker === peerDisp))
+  ) {
+    return peerAvatarFn(currentRoom);
+  }
+  return fallbackAvatar(normSpeaker || String(senderId || pid || "guest"));
+}
+
+export function mountMeetingBridge({
+  root,
+  assets,
+  lang,
+  w,
+  state,
+  roomAIs,
+  roomName,
+  peerName,
+  peerAvatar,
+  avatarFor,
+  getCurrentAvatar,
+  writable,
+  isHome,
+  onReturnToRoom,
+  initialMeetings,
+  initialAuthoritative,
+  eventBuffer,
+  onRoomMeetingChange,
+  onInCallChange,
+  sendMeetingEvent,
+  meetingRequest,
+}) {
+  const ui = mountMeeting({
+    root,
+    assets,
+    lang,
+    resolveAvatarIdx: info =>
+      resolveMeetingAvatarIdx({
+        ...info,
+        currentRoom: state.current,
+        w,
+        myName: state.name,
+        myAvatar: getCurrentAvatar(),
+        peerNameFn: peerName,
+        peerAvatarFn: peerAvatar,
+        fallbackAvatar: avatarFor,
+      }),
+    getRoom: () => {
+      const r = state.current;
+      return r?.id
+        ? {
+            id: r.id,
+            name: roomName(r, w),
+            writable: writable(r),
+            madeByMe: !!r.channel?.made_by_me,
+            hasComma: roomHasComma(r, roomAIs, w),
+            isHome: isHome(),
+          }
+        : { id: "", name: "", writable: false, madeByMe: false, hasComma: false, isHome: isHome() };
+    },
+    getRoomName: id => {
+      const r = state.rooms.get(id);
+      return r ? roomName(r, w) : "";
+    },
+    onReturnToRoom,
+    getMyRootId: () => state.me?.root_id || "",
+    myName: () => state.name || "",
+    initialMeetings,
+    initialAuthoritative,
+    onRoomMeetingChange,
+    onInCallChange,
+    sendMeetingEvent,
+    meetingRequest,
+  });
+  for (const [, list] of eventBuffer) {
+    for (const args of list) ui.receiveMeetingEvent(...args);
+  }
+  eventBuffer.clear();
+  return ui;
+}

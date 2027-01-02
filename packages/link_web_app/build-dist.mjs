@@ -3,7 +3,7 @@
 // Pinned external tool versions (fails loudly on any mismatch; never silently falls back):
 //   - Node.js major: 24  (zlib.brotliCompressSync output can vary across Node/Brotli versions)
 //   - Binaryen 134 (`wasm-opt` and `wasm-split` in the same directory)
-//   - esbuild: 0.25.12  (`esbuild --version` must equal `0.25.12`)
+//   - vite-plus: 1.12.0  (Vite 8 + Rolldown + Oxc)
 //   - pionc: built from the repo's pinned toolchain commit
 //
 // Usage:
@@ -17,19 +17,16 @@
 //   --pionc PATH       Override `pionc` binary (env: `PIONC`, else PATH lookup).
 //   --wasm-opt PATH    Override `wasm-opt` binary (env: `WASM_OPT` or `PION_WASM_OPT`,
 //                      else `<pkg>/node_modules/.bin/wasm-opt`, `<repo>/node_modules/.bin/wasm-opt`, PATH).
-//   --esbuild PATH     Override `esbuild` binary (env: `ESBUILD` or `INVAR_ESBUILD`,
-//                      else `<pkg>/node_modules/.bin/esbuild`, `<repo>/node_modules/.bin/esbuild`,
-//                      `~/.cache/invar-component-tools/esbuild/node_modules/.bin/esbuild`, PATH).
 //   --skip-wasm-opt    Dev only: build a single unoptimized chat module.
-//   --skip-minify-js   Dev only: skip `esbuild --minify`.
+//   --skip-minify-js   Dev only: skip JS/CSS minification.
 //   --skip-precompress Dev only: skip brotli-11 `.br` sidecar generation.
 //   --skip-cli         Dev only: leave out what is downloaded, the command line and the app for Android.
 //
 // Builds `link_web_app` for `wasm32`, runs pinned `wasm-opt` (`-Oz --enable-simd`),
-// minifies JS/MJS assets with pinned `esbuild --minify`, places each immutable asset under
-// its own content hash with brotli-11 `.br` sidecars, rewrites `index.html`
-// and `join.html` to reference the UI, validates strict CSP hygiene, prints deterministic
-// sha256 digests, and optionally writes `--manifest`.
+// bundles/minifies JS/MJS/JSX/CSS assets with pinned `vite-plus` (Rolldown + Oxc),
+// places each immutable asset under its own content hash with brotli-11 `.br` sidecars,
+// rewrites `index.html` and `join.html` to reference the UI, validates strict CSP &
+// Trusted Types hygiene, prints deterministic sha256 digests, and optionally writes `--manifest`.
 //
 // The command line that a person's AI runs goes out with the page, under `cli/v<version>/`: the files of the public
 // release that `cli.json` names, each checked against its SHA-256 there. So whoever can open the page can install it,
@@ -64,6 +61,7 @@ async function mapLimit(items, limit, fn) {
   await Promise.all(workers);
   return results;
 }
+import { build as viteBuild } from "vite-plus";
 import { appCode, downloadPage } from "./download-page.mjs";
 import { checkPairCalls } from "./pair-calls.mjs";
 import { avatarCount } from "./site/avatar.mjs";
@@ -77,14 +75,14 @@ import { pairWords } from "./site/pair-words.mjs";
 const PINNED_NODE_MAJOR = 24;
 const PINNED_BINARYEN_VERSION = "134.0.0";
 const PINNED_BINARYEN_MAJOR = "134";
-const PINNED_ESBUILD_VERSION = "0.25.12";
+const PINNED_VP_VERSION = "1.12.0";
 const CORE = "link_web_app.wasm";
 const PAIR = "link_web_pair.wasm";
 const AVATARS = Array.from({ length: avatarCount }, (_, i) => `avatar-${i}.webp`);
 const UI_FILES = [
   ...AVATARS,
   "boot.css", "room.mjs", "favicon.svg", "wipe-hash.js", "signed-in.js",
-  "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css", "comma.mjs", "meeting.mjs", "meeting.css",
+  "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css", "comma.mjs", "sheets.mjs", "meeting.mjs", "meeting.css",
   ...locales.flatMap(lang => [`boot-${lang}.mjs`, `pair-${lang}.mjs`]),
 ].sort();
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
@@ -117,7 +115,6 @@ const { values: args } = parseArgs({
     manifest: { type: "string" },
     pionc: { type: "string" },
     "wasm-opt": { type: "string" },
-    esbuild: { type: "string" },
     "skip-wasm-opt": { type: "boolean", default: false },
     "skip-minify-js": { type: "boolean", default: false },
     "skip-precompress": { type: "boolean", default: false },
@@ -172,22 +169,55 @@ function resolveWasmOpt() {
   );
 }
 
-function resolveEsbuild() {
-  const candidates = [];
-  if (args.esbuild) candidates.push(path.resolve(args.esbuild));
-  if (process.env.ESBUILD) candidates.push(path.resolve(process.env.ESBUILD));
-  if (process.env.INVAR_ESBUILD) candidates.push(path.resolve(process.env.INVAR_ESBUILD));
-  candidates.push(path.join(here, "node_modules/.bin/esbuild"));
-  candidates.push(path.join(repoRoot, "node_modules/.bin/esbuild"));
-  candidates.push(path.join(os.homedir(), ".cache/invar-component-tools/esbuild/node_modules/.bin/esbuild"));
-  const found = findInPath("esbuild");
-  if (found) candidates.push(found);
-  for (const c of candidates) {
-    if (c && fs.existsSync(c)) return c;
+function assertSafeSources() {
+  const sourceSink =
+    /dangerouslySetInnerHTML|\.(?:innerHTML|outerHTML)\s*=|insertAdjacentHTML|document\.write|setHTMLUnsafe|\bsrcdoc\b|createContextualFragment|\binnerHTML\s*=\s*\{/;
+  for (const ent of fs.readdirSync(path.join(here, "site"))) {
+    if (!/\.(?:m?js|jsx)$/.test(ent) || ent.endsWith(".test.mjs")) continue;
+    const src = fs.readFileSync(path.join(here, "site", ent), "utf8");
+    if (sourceSink.test(src)) {
+      throw new Error(`Forbidden HTML injection sink in site/${ent}`);
+    }
   }
-  throw new Error(
-    `esbuild not found (requires esbuild@${PINNED_ESBUILD_VERSION}). Pass --esbuild PATH, set ESBUILD/INVAR_ESBUILD, or add esbuild to PATH.`,
-  );
+}
+
+function assertSafeJsBundles(dir, names) {
+  const forbidden = /\b(?:outerHTML|insertAdjacentHTML|document\.write|setHTMLUnsafe|srcdoc|createContextualFragment)\b/;
+  const preactInnerHtml =
+    /\.__html==[A-Za-z_$][\w$]*\.__html\|\|[A-Za-z_$][\w$]*\.__html==[A-Za-z_$][\w$]*\.innerHTML\)\|\|\([A-Za-z_$][\w$]*\.innerHTML=[A-Za-z_$][\w$]*\.__html\)/;
+  for (const name of names) {
+    if (!/\.(?:m?js)$/.test(name)) continue;
+    const code = fs.readFileSync(path.join(dir, name), "utf8");
+    if (forbidden.test(code)) {
+      throw new Error(`Forbidden DOM HTML sink in built asset ${name}`);
+    }
+    if (name === "room.mjs") {
+      // Preact's reconciler contains a single dead-branch innerHTML assignment behind
+      // dangerouslySetInnerHTML. Reject any additional innerHTML occurrence or prop write.
+      const innerMatches = [...code.matchAll(/\.innerHTML/g)];
+      const dangerMatches = [...code.matchAll(/dangerouslySetInnerHTML/g)];
+      if (innerMatches.length > 2 || dangerMatches.length > 2 || !preactInnerHtml.test(code)) {
+        throw new Error(`Unexpected innerHTML/dangerouslySetInnerHTML pattern in ${name}`);
+      }
+      if (/dangerouslySetInnerHTML\s*[:=]/.test(code)) {
+        throw new Error(`Application dangerouslySetInnerHTML usage found in ${name}`);
+      }
+    } else if (/dangerouslySetInnerHTML|\.innerHTML\b/.test(code)) {
+      throw new Error(`Forbidden innerHTML/dangerouslySetInnerHTML in built asset ${name}`);
+    }
+  }
+}
+
+function assertVpVersion() {
+  const pkgPath = path.join(here, "node_modules/vite-plus/package.json");
+  if (!fs.existsSync(pkgPath)) {
+    throw new Error(`vite-plus not found at ${pkgPath}; run npm ci in packages/link_web_app`);
+  }
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  if (pkg.version !== PINNED_VP_VERSION) {
+    throw new Error(`Expected vite-plus ${PINNED_VP_VERSION}, saw ${pkg.version}`);
+  }
+  console.log(`vite_plus_version=${pkg.version}`);
 }
 
 function assertStrictHtml(htmlPath, first, styleUrl) {
@@ -382,47 +412,76 @@ try {
     if (unexpected.length) throw new Error(`Unexpected ${name} imports: ${unexpected.map(i => i.name).join(", ")}`);
   }
 
-  const esbuild = resolveEsbuild();
-  const version = execFileSync(esbuild, ["--version"], { encoding: "utf8" }).trim();
-  if (version !== PINNED_ESBUILD_VERSION) throw new Error(`Expected esbuild ${PINNED_ESBUILD_VERSION}, saw ${version}`);
-  console.log(`esbuild_version=${version}`);
+  assertVpVersion();
 
   // Only the labels depend on the language.
   const bundleJobs = [];
   function bundle(source, name, format, defines = {}) {
-    const flags = ["--bundle", "--target=es2020", "--tsconfig-raw={}", "--log-level=warning", "--charset=utf8"];
-    if (format) flags.push("--format=" + format);
-    if (!args["skip-minify-js"]) flags.push("--minify");
-    for (const [key, value] of Object.entries(defines)) flags.push(`--define:${key}=${JSON.stringify(value)}`);
-    bundleJobs.push([path.join(here, "site", source), ...flags, `--outfile=${path.join(stageDir, name)}`]);
+    bundleJobs.push({ source, name, format, defines });
   }
   bundle("boot.css", "boot.css");
   bundle("pair.css", "pair.css");
-  bundle("devices.mjs", "devices.mjs", "esm");
+  bundle("devices.mjs", "devices.mjs", "es");
   bundle("devices.css", "devices.css");
-  bundle("comma.mjs", "comma.mjs", "esm");
-  bundle("meeting.mjs", "meeting.mjs", "esm");
+  bundle("comma.mjs", "comma.mjs", "es");
+  bundle("sheets.mjs", "sheets.mjs", "es");
+  bundle("meeting.mjs", "meeting.mjs", "es");
   bundle("meeting.css", "meeting.css");
   const early = {}, headlines = {};
   for (const lang of locales) {
     const shell = shellWords[lang];
     const chat = chatWords(lang), site = siteWords(lang);
     // Send only the words needed above the fold before we have the module.
-    const { title, lead, openInBrowser, addressCopied, ...laterSite } = site;
-    const { download, bring, invite, inviteShort, firstLine, draft, message, send, close, copy, tryAgain, ...laterChat } = chat;
+    const { title, lead, openInBrowser, addressCopied, source, ...laterSite } = site;
+    const {
+      download,
+      bring,
+      invite,
+      inviteShort,
+      firstLine,
+      draft,
+      message,
+      send,
+      close,
+      copy,
+      tryAgain,
+      newChat,
+      history,
+      me,
+      privacy,
+      ...laterChat
+    } = chat;
     early[lang] = [shell.htmlLang, shell.openingLink, shell.loadErrTitle, shell.reload];
     headlines[lang] = {
-      title, lead, download, bring, invite, inviteShort, firstLine, draft, message, send,
-      openInBrowser, addressCopied, close, copy, tryAgain,
+      title,
+      lead,
+      download,
+      bring,
+      invite,
+      inviteShort,
+      firstLine,
+      draft,
+      message,
+      send,
+      openInBrowser,
+      addressCopied,
+      close,
+      copy,
+      tryAgain,
+      newChat,
+      history,
+      me,
+      privacy,
+      source,
     };
     const { htmlLang, reload, loadErrTitle, signedIn, notSignedIn, openApp, ...startup } = shell;
     const labels = { lang, shell: startup, chat: laterChat, site: laterSite };
     fs.writeFileSync(path.join(stageDir, "boot-" + lang + ".mjs"), "export default " + JSON.stringify(labels) + ";\n");
-    bundle("pair.mjs", `pair-${lang}.mjs`, "esm", {
+    bundle("pair.mjs", `pair-${lang}.mjs`, "es", {
       __LINK_LANG__: lang, __LINK_PAIR__: pairWords(lang),
     });
   }
-  bundle("boot.mjs", "room.mjs", "esm", { __LINK_WEB__: true });
+  bundle("boot.mjs", "room.mjs", "es", { __LINK_WEB__: true });
   bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_STORE__: IDB_NAME });
   bundle("signed-in.mjs", "signed-in.js", "iife", {
     __LINK_SIGNED_IN__: Object.fromEntries(locales.map(lang => {
@@ -435,16 +494,62 @@ try {
     bundle("download.css", "download.css");
   }
 
+  async function runBundle({ source, name, format, defines }) {
+    process.env.NODE_ENV = "production";
+    const input = path.join(here, "site", source);
+    const isCss = name.endsWith(".css");
+    const define = Object.fromEntries(Object.entries(defines).map(([k, v]) => [k, JSON.stringify(v)]));
+    const jobOut = path.join(tmpDir, "vp-" + name.replace(/[^a-z0-9.-]/gi, "_"));
+    fs.mkdirSync(jobOut, { recursive: true });
+    await viteBuild({
+      root: here,
+      configFile: false,
+      mode: "production",
+      logLevel: "warn",
+      publicDir: false,
+      oxc: {
+        jsx: { runtime: "automatic", importSource: "preact", development: false },
+      },
+      define,
+      build: {
+        outDir: jobOut,
+        emptyOutDir: true,
+        target: "es2020",
+        cssTarget: ["chrome107", "safari15.4", "firefox115"],
+        minify: args["skip-minify-js"] ? false : "oxc",
+        cssMinify: args["skip-minify-js"] ? false : "lightningcss",
+        modulePreload: false,
+        rolldownOptions: {
+          input,
+          preserveEntrySignatures: format === "es" ? "exports-only" : false,
+          output: isCss
+            ? { assetFileNames: name }
+            : {
+                format,
+                entryFileNames: name,
+                codeSplitting: false,
+                ...(format === "iife" ? { name: "__ml" } : {}),
+              },
+        },
+      },
+    });
+    fs.copyFileSync(path.join(jobOut, name), path.join(stageDir, name));
+  }
+
   // Run the two pionc builds serially to avoid cache contention, while
-  // overlapping wasm-opt/wasm-split and esbuild bundles with the rest.
-  const bundlesPromise = mapLimit(bundleJobs, 4, job => execFileAsync(esbuild, job));
+  // overlapping wasm-opt/wasm-split and Vite+ (Rolldown + Oxc) bundles with the rest.
+  const bundlesPromise = mapLimit(bundleJobs, 2, runBundle);
   // Keeping larger single-caller functions separate makes this core
   // compress better under Brotli and gzip, even though the raw Wasm grows.
   const rawApp = compileWasmRaw("link_web_app");
   const optAppPromise = optimizeWasm("link_web_app", rawApp, /^ml_web_/, "--one-caller-inline-max-function-size=24");
   const rawQr = compileWasmRaw("link_web_qr");
   const optQrPromise = optimizeWasm("link_web_qr", rawQr, /^ml_qr_(read|draw)$/);
+  assertSafeSources();
   await Promise.all([optAppPromise, optQrPromise, bundlesPromise]);
+  if (!args["skip-minify-js"]) {
+    assertSafeJsBundles(stageDir, bundleJobs.map(j => j.name));
+  }
 
   if (android) {
     fs.writeFileSync(path.join(stageDir, "app-code.svg"), appCode(fs.readFileSync(path.join(stageDir, "link_web_qr.wasm"))));
@@ -508,7 +613,7 @@ try {
     `data-${name}-${lang.toLowerCase()}="${urls[name + "-" + lang + ".mjs"]}"`));
   const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"` +
     (wasmOpt ? ` data-pair-core="${urls[PAIR]}"` : "");
-  const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}" data-comma="${urls["comma.mjs"]}" data-meeting="${urls["meeting.mjs"]}" data-meeting-css="${urls["meeting.css"]}"`;
+  const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}" data-comma="${urls["comma.mjs"]}" data-sheets="${urls["sheets.mjs"]}" data-meeting="${urls["meeting.mjs"]}" data-meeting-css="${urls["meeting.css"]}"`;
   const avatars = AVATARS.map((name, i) => `data-avatar${i}="${urls[name]}"`);
   // Only this gives the chat its way to the app.
   const getApp = android ? ' data-app="/app"' : "";

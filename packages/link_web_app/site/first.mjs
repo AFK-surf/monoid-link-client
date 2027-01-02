@@ -3,6 +3,20 @@ import { appLinks } from "./app-link.mjs";
 
 const get = id => document.getElementById(id);
 
+export function fillSiteFooter(w) {
+  const privacy = get("site-privacy");
+  if (privacy && w.privacy) privacy.textContent = w.privacy;
+  const source = get("source");
+  if (source && w.source) source.textContent = w.source;
+}
+
+export function releaseReturningControls() {
+  for (const id of ["chat-bar", "home-actions", "chat-list"]) {
+    const node = get(id);
+    if (node) node.inert = false;
+  }
+}
+
 // Wire this once. The chat module can arrive between a press and a release.
 export function siteControls(app, words, w) {
   // Parse both labels before the editor so even a response paused at
@@ -79,6 +93,12 @@ export function placeEditor(w, app, phone, signal) {
     if (!root.classList.replace("reserve", "front")) return;
     actions.header();
     hero.hidden = bar.hidden = false;
+    const footer = get("site");
+    if (footer) {
+      fillSiteFooter(w);
+      footer.inert = true;
+      footer.hidden = false;
+    }
     // At large sizes autofocus can scroll past the headline while the
     // editor is still hidden. Keep the position of an actual press or
     // keystroke. If storage needs opening, leave the editor in view.
@@ -87,4 +107,52 @@ export function placeEditor(w, app, phone, signal) {
     }
   };
   return actions;
+}
+
+// Lay out the blank new-chat skeleton for returning users with existing rooms
+// so frame 0 matches ready() with zero background, sidebar, or composer jump.
+export function placeReturning(w, collapsed) {
+  const editor = get("ime");
+  if (!editor) return;
+  const actions = get("home-actions");
+  if (actions) editor.after(actions);
+  for (const id of ["chat-bar", "home-actions", "chat-list"]) {
+    const node = get(id);
+    if (node) node.inert = true;
+  }
+  const mobile = matchMedia("(max-width: 767px)").matches;
+  const conv = get("conversation");
+  const title = get("blank-title");
+  if (conv) conv.classList.add("blank");
+  if (title) {
+    title.textContent = w.newChat;
+    title.hidden = false;
+  }
+  const aiSpan = get("home-ai")?.querySelector("span");
+  if (aiSpan) aiSpan.textContent = w.bring;
+  const invSpan = get("home-invite")?.querySelector("span");
+  if (invSpan) invSpan.textContent = mobile ? w.inviteShort : w.invite;
+  editor.placeholder = mobile ? w.firstLine : w.draft;
+  editor.setAttribute("aria-label", w.message);
+  get("send")?.setAttribute("aria-label", w.send);
+  const listBrand = get("list-brand");
+  if (listBrand) {
+    const img = listBrand.firstElementChild;
+    if (img && !img.getAttribute("src")) {
+      const src = get("mark")?.firstElementChild?.getAttribute("src") || img.dataset.src;
+      if (src) img.src = src;
+    }
+    listBrand.hidden = false;
+  }
+  const listTitle = get("list-title");
+  if (listTitle) listTitle.textContent = w.history;
+  const listNewSpan = get("list-new")?.querySelector("span");
+  if (listNewSpan) listNewSpan.textContent = w.newChat;
+  const profileSpan = get("profile")?.querySelector("span");
+  if (profileSpan) profileSpan.textContent = w.me;
+  const list = get("chat-list");
+  const tall = window.innerHeight >= 10 * (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
+  if (list && !mobile && !collapsed && tall && !list.open) {
+    list.open = true;
+  }
 }

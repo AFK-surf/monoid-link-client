@@ -10,6 +10,7 @@ export function mountSite({ site, w, labels, actions, back, pair, syncLabel, pri
   get("site-privacy").onclick = privacy;
   sync.textContent = syncLabel;
   sync.onclick = pair;
+  site.inert = false;
   return {
     sign: get("site-sign"),
     startPress: target => actions.header().start(target),
