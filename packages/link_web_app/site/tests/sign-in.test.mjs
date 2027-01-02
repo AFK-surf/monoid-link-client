@@ -28,7 +28,7 @@ test("only the core can offer sign-in, on the empty home or in Me", async t => {
   assert(!await visible("#chat-dialog"));
   assert(!await visible("#site-sign #sign-in"));
   await account(tap);
-  assert.equal(await read('document.querySelector("#first-device").innerText'), "在另一台设备登录同一个账号，就能看到同样的聊天。");
+  assert.equal(await read('document.querySelector("#first-device").innerText'), chatWords("zh").firstDevice);
   assert(!await visible("#sign-in"));
   assert(await read('document.querySelector("#dialog-body").innerText.includes("已登录")'));
   await emit("SignIn", "In", "", true);
@@ -119,7 +119,7 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
     }
     await emit("SignIn", "In", "", false);
     await account(tap);
-    const first = lang === "zh-TW" ? "在另一台裝置登入同一個帳號，就能看到相同的聊天。" : chatWords(lang).firstDevice;
+    const first = chatWords(lang).firstDevice;
     assert.equal(await read('document.querySelector("#first-device").innerText'), first);
     assert(await read(`(() => {
       const box = id => document.getElementById(id).getBoundingClientRect();
@@ -1205,4 +1205,24 @@ test("a late failure sheet never reads a ring result as account status", async t
     await run('document.querySelector("#dialog-body .primary").click()');
     assert.deepEqual(await commands("SignIn"), []);
   }
+});
+
+test("cross-room draft blocking sign-in names the room and offers a jump button", async t => {
+  const { mount, run, read, tap, emit, visible } = await chat(t);
+  await mount({ width: 1280 });
+  await run(`chat.ready();
+    chat.receive({ t: "HydrateChannel", a: [{ channel_id: "room-a", peer_user_id: "p1", peer_display_name: "Alice", people: [], over: { t: "GoesOn", a: [] }, can_send: true, waits: false }] });
+    chat.receive({ t: "HydrateChannel", a: [{ channel_id: "room-b", peer_user_id: "p2", peer_display_name: "Bob", people: [], over: { t: "GoesOn", a: [] }, can_send: true, waits: false }] });
+    chat.receive({ t: "GoOnWith", a: ["room-a"] });`);
+  await run('editor.value = "unsent secret"; editor.dispatchEvent(new Event("input"))');
+  await tap('#rooms button[aria-label="Bob"]');
+  await emit("SignIn", "Out", "", false);
+  await tap("#profile");
+  await tap("#sign-in");
+  assert(await visible("#sign-draft"));
+  assert.match(await read('document.querySelector("#sign-draft").textContent'), /Alice/);
+  assert(await visible("#sign-draft-go"));
+  await tap("#sign-draft-go");
+  assert(!await visible("#chat-dialog"));
+  assert.equal(await read("editor.value"), "unsent secret");
 });

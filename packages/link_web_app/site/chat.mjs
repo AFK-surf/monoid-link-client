@@ -33,13 +33,13 @@ function invitation(text) {
   if (/\s/.test(text)) return false;
   try {
     const url = new URL(text);
-    return (url.origin === "https://monoid.link" || url.origin === location.origin)
+    return (url.origin === "https://monoid.link" || url.origin === "https://app.monoid.build" || url.origin === location.origin)
       && url.pathname === "/join" && !url.search && !url.username && !url.password && url.hash.length > 1;
   } catch { return false; }
 }
 
 export function mountChat({ locale, root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
-  assets = {}, site, first: actions, startOnSite = !!site, joining = false, safari = false }) {
+  assets = {}, site, first: actions, startOnSite = !!site, joining = false, safari = false, openPrivacy = false, bareJoin = false }) {
   // The bundle receives its labels and the live controls from the first
   // script. An unbundled page can construct them here instead.
   if (typeof __LINK_WEB__ === "undefined") {
@@ -286,6 +286,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       r.draft = draft();
       restoreDraft(next);
       state.current = next;
+      takeTabDraft();
       finishInvite(null);
       cancelCopy();
       tell("");
@@ -634,14 +635,26 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       if (!r.id) start();
     });
   }
-  function copyLocalAi() {
+  function copyLocalAi(replacing) {
     closePanel();
-    fromWindow(true);
+    if (replacing) {
+      if (replacing.ok()) want(true, replacing.remove);
+    } else fromWindow(true);
   }
-  function commaHooks() {
+  function commaHooks(replacing = null) {
     return {
       lang,
       pageOrigin: location.origin,
+      replacing: !!replacing,
+      replaceLinkId: replacing?.linkId || "",
+      onReplaced: id => {
+        if (replacing) {
+          if (replacing.ok()) replacing.remove();
+        } else if (id) {
+          const link = state.current.links.get(id);
+          if (link?.may_remove) command("DisconnectLink", state.current.id, id);
+        }
+      },
       roomId: () => state.current.id || "",
       selectRoom: id => {
         if (!id || !state.rooms.has(id) || !writable(state.rooms.get(id)) || state.joining || state.clearing) return false;
@@ -661,33 +674,28 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       },
       allowLogin() {
         if (!unsent()) return true;
-        if (!byId("sign-draft")) {
-          const warning = element("p", w.signDraft);
-          warning.id = "sign-draft";
-          warning.setAttribute("role", "alert");
-          body.append(warning);
-        }
+        if (!byId("sign-draft")) body.append(draftWarn(draftSpot()));
         return false;
       },
       icons: () => [robot(), icon("M8 11q0-3 3-3h7q3 0 3 3v7q0 3-3 3h-7q-3 0-3-3ZM4 16q-2 0-2-3V5q0-3 3-3h8q3 0 3 2")],
       requestInvite,
-      copyLocalAi,
+      copyLocalAi: () => copyLocalAi(replacing),
       notice: text => tell(text),
     };
   }
-  async function openAiSheet() {
+  async function openAiSheet(replacing = null) {
     if (state.clip || state.clearing || state.joining || dialog.open || modalList()) return;
     const r = state.current;
     const current = () => state.current === r && state.mode !== "blocked" && !state.clip && !state.joining &&
-      !dialog.open && !modalList() && writable(r) && !roomAIs(r, w).mine.length;
+      !dialog.open && !modalList() && writable(r) && (replacing ? replacing.ok() : !roomAIs(r, w).mine.length);
     let module;
     try { module = await loadComma(); }
     catch {
-      if (current()) panel(w.bad, answer(w.retry, () => { closePanel(); openAiSheet(); }, "primary"),
-        answer(w.copyLocal, copyLocalAi));
+      if (current()) panel(w.bad, answer(w.retry, () => { closePanel(); openAiSheet(replacing); }, "primary"),
+        answer(w.copyLocal, () => copyLocalAi(replacing)));
       return;
     }
-    if (current()) module.openCommaSheet(commaHooks());
+    if (current()) module.openCommaSheet(commaHooks(replacing));
   }
   function handleCommaCallback(query) {
     if (!assets.comma) return Promise.resolve(null);
@@ -1120,7 +1128,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     label(byId("history"), mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
     byId("more").hidden = !history || !!state.enter;
-    byId("app-me").hidden = !history || !!state.enter || (blank && list.open && !modalList());
+    byId("app-me").hidden = !history || !!state.enter || (list.open && !modalList());
     updateCallButton(history && !state.enter);
     if (meetingUI) meetingUI.syncRoom();
     state.updateOptions?.();
@@ -1374,6 +1382,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function badLink() {
     const [title, help] = state.linkError.split(/\n(.*)/s);
     panel(title, element("p", help || w.retryLink));
+    quietFocus(byId("dialog-close"));
   }
 
   function closePanel(cancel = false) {
@@ -1477,9 +1486,73 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     } else sign.remove();
   }
 
-  function unsent() {
+  const TD = "mlk_td";
+  let tabDraft = null;
+  function saveDraft() {
+    const t = composer.value;
+    if (!t) return;
+    try {
+      sessionStorage.setItem(TD, JSON.stringify({
+        u: state.identity || "guest",
+        r: state.enter ? "" : state.current.id || "",
+        t,
+      }));
+    } catch {}
+  }
+  function takeTabDraft() {
+    if (!tabDraft) {
+      try {
+        const raw = sessionStorage.getItem(TD);
+        if (!raw) return;
+        sessionStorage.removeItem(TD);
+        const p = JSON.parse(raw);
+        if (p && typeof p.t === "string" && p.t && typeof p.r === "string" && typeof p.u === "string") tabDraft = p;
+      } catch { return; }
+    }
+    if (!tabDraft) return;
+    const { u, r, t } = tabDraft;
+    if (u !== (state.identity || "guest")) { tabDraft = null; return; }
+    if (r === (state.current.id || "")) {
+      tabDraft = null;
+      if (!composer.value && !state.composing && writable(state.current)) {
+        edit([t, t.length, t.length, "none"]);
+        input();
+      }
+    }
+  }
+
+  function draftSpot() {
     const dirty = r => r.draft?.[0] || r.unsent.some(m => !m.placed);
-    return occupied() || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty);
+    if (occupied() || dirty(state.fresh)) return state.fresh;
+    for (const r of state.rooms.values()) if (dirty(r)) return r;
+    if (state.drafts.size) return state.rooms.get(state.drafts.keys().next().value) || true;
+    return null;
+  }
+  const unsent = () => !!draftSpot();
+  const tr5 = m => m[lang] || m.en;
+  const goSee = { zh: "去看看", "zh-TW": "去看看", en: "View", ja: "見る", ko: "보기" };
+  const hasDraftIn = {
+    zh: n => `「${n}」还有未发草稿。`,
+    "zh-TW": n => `「${n}」還有未發草稿。`,
+    en: n => `Unsent draft in “${n}”. `,
+    ja: n => `「${n}」に未送信の下書きがあります。`,
+    ko: n => `‘${n}’에 보내지 않은 초안이 있어요. `,
+  };
+  function draftWarn(spot) {
+    const other = spot && spot !== true && (spot !== state.fresh || state.current !== state.fresh);
+    const p = element("p", other ? (tr5(hasDraftIn)(spot === state.fresh ? w.newChat : roomName(spot, w)) + w.signDraft) : w.signDraft);
+    p.id = "sign-draft";
+    p.setAttribute("role", "alert");
+    if (other) {
+      const go = button(tr5(goSee), () => {
+        dismiss();
+        select(spot);
+        composer.focus({ preventScroll: true });
+      });
+      go.id = "sign-draft-go";
+      p.append(" ", go);
+    }
+    return p;
   }
 
   function startSignIn(click) {
@@ -1487,12 +1560,12 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         (click && (!sign.isConnected || state.pair)) || ["Going", "Back", "Rings"].includes(state.sign[0])) return false;
     // This click will navigate away. Keep unfinished work in its editor.
     const field = body.querySelector("input");
-    if (unsent() || (field && field.value !== state.name)) {
+    const spot = draftSpot();
+    const nameDirty = field && field.value !== state.name;
+    if (spot || nameDirty) {
       if (dialog.open) {
         if (!byId("sign-draft")) {
-          const warning = element("p", w.signDraft);
-          warning.id = "sign-draft";
-          body.insertBefore(warning, field ? sign : body.querySelector("button"));
+          body.insertBefore(draftWarn(nameDirty && !spot ? null : spot), field ? sign : body.querySelector("button"));
         }
       } else tell(w.signDraft);
       return false;
@@ -1820,7 +1893,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
 
   function quietFocus(el) {
     dialog.classList.add("quiet-focus");
-    el.focus();
+    el.focus({ preventScroll: true });
     const wake = () => dialog.classList.remove("quiet-focus");
     el.addEventListener("keydown", wake, { once: true });
     el.addEventListener("blur", wake, { once: true });
@@ -2003,7 +2076,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       recall(r, link.link_id);
     });
     if (call) actions.push(call);
-    if (link.owner_is_me && link.state === "Connected") actions.push(button(w.change, () => ask(true)));
+    if (link.owner_is_me && link.state === "Connected") {
+      actions.push(button(w.change, () => {
+        if (!allowed()) return menu(link.link_id);
+        dismiss();
+        openAiSheet({ linkId: link.link_id, ok: allowed, remove });
+      }));
+    }
     const disconnect = button("", () => ask(false), "danger");
     actions.push(disconnect);
     // On wide screens the header takes the clicked row's place so a second
@@ -2066,7 +2145,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         const [{ showDevices }] = await loadSheet("devices");
         if (state.devicePage !== page) return;
         Object.assign(page, showDevices({
-          body, lang, words: w, rows: state.devices, back, clicks,
+          body, lang, words: w, rows: state.devices, back, clicks, quietFocus,
           remove: id => state.devicePage === page && command("PutOut", id),
         }));
       } catch (url) {
@@ -2102,6 +2181,21 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     }
   }
 
+  const commaPrivacyErr = {
+    zh: "未能加载 Comma 隐私补充说明。",
+    "zh-TW": "未能載入 Comma 隱私補充說明。",
+    en: "Couldn't load Comma privacy details.",
+    ja: "Comma のプライバシー詳細を読み込めませんでした。",
+    ko: "Comma 개인정보 추가 안내를 불러오지 못했어요.",
+  };
+  const incompleteLink = {
+    zh: "这个链接不完整。\n请让对方再发一个链接。",
+    "zh-TW": "這個連結不完整。\n請對方再傳一個連結。",
+    en: "This link is incomplete.\nAsk them to send a new one.",
+    ja: "このリンクは不完全です。\n相手に新しいリンクを送ってもらってください。",
+    ko: "이 링크가 불완전해요.\n상대방에게 새 링크를 보내 달라고 하세요.",
+  };
+
   function showPrivacy() {
     panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.metadata, w.server].map(text => element("p", text)));
     const account = element("p", w.afkPrivacy);
@@ -2109,10 +2203,22 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.updateOptions();
     if (assets.comma) {
       const mark = privacyMark = {};
-      loadComma().then(m => {
-        if (privacyMark !== mark || !dialog.open) return;
-        for (const text of m.commaPrivacyLines(lang)) body.append(element("p", text));
-      }, () => {});
+      const extra = element("div");
+      extra.id = "privacy-comma";
+      body.append(extra);
+      const loadExtra = () => {
+        extra.replaceChildren();
+        loadComma().then(m => {
+          if (privacyMark !== mark || !dialog.open) return;
+          extra.replaceChildren(...m.commaPrivacyLines(lang).map(text => element("p", text)));
+        }, () => {
+          if (privacyMark !== mark || !dialog.open) return;
+          const msg = element("p", tr5(commaPrivacyErr));
+          msg.setAttribute("role", "alert");
+          extra.replaceChildren(msg, button(w.retry, loadExtra));
+        });
+      };
+      loadExtra();
     }
   }
 
@@ -2295,6 +2401,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
 
   function cleared(removed = false, by = "") {
     finishInvite(null);
+    tabDraft = null;
     commaBack = null;
     commaMod?.clearCommaSession?.();
     clearMeetingState();
@@ -2412,7 +2519,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     panel(name ? named(w.invitedBy, name) : w.invited, offer, enter);
     dialog.className = "join";
     if (state.guest) offer.setAttribute("aria-description", w.guest);
-    enter.focus({ preventScroll: true });
+    quietFocus(enter);
     reportChat();
   }
 
@@ -2629,7 +2736,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         else if (y) state.activity.add(x);
         else state.activity.delete(x);
         break;
-      case "AccountSwitched": state.identity = ""; state.activity.clear(); state.drafts.clear(); break;
+      case "AccountSwitched": state.identity = ""; tabDraft = null; state.activity.clear(); state.drafts.clear(); break;
       case "ChatPeople":
         get(x).channel.people = y;
         state.identity ||= y.find(p => p.me)?.user_id;
@@ -2833,7 +2940,16 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     // Enter pressed before mount belongs to the new chat only.
     else if (!scanning && !state.removed && state.current === fresh && composer.hasAttribute("data-send")) compose();
     composer.removeAttribute("data-send");
+    takeTabDraft();
     draw();
+    if (bareJoin) {
+      bareJoin = false;
+      state.linkError = tr5(incompleteLink);
+      badLink();
+    } else if (openPrivacy) {
+      openPrivacy = false;
+      showPrivacy();
+    }
     // A returning device already needs the sync module. Leave the QR
     // encoder and pairing UI on demand for that visit.
     if (!phone && !scanning && !syncing && state.canPair && !navigator.connection?.saveData) {
@@ -2858,6 +2974,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.activity.clear();
     cancelCopy();
     finishInvite(null);
+    tabDraft = null;
     commaBack = null;
     commaMod?.clearCommaSession?.();
     clearMeetingState();
@@ -2956,6 +3073,14 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const question = state.pair?.question;
     if (question && (e.repeat || !question.shown)) e.preventDefault();
   });
+  window.addEventListener("keydown", e => {
+    if (front && !dialog.open && !modalList() && !e.ctrlKey && !e.metaKey && !e.altKey &&
+        document.activeElement === document.body &&
+        (e.key?.length === 1 || e.key === "Process") &&
+        !document.querySelector("#boot:not([hidden]), #tab-lock:not([hidden])")) {
+      composer.focus({ preventScroll: true });
+    }
+  }, true);
   dialog.oncancel = e => {
     e.preventDefault();
     if (state.devicePage) state.devicePage.back();
@@ -2989,5 +3114,5 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     input(true);
     preview(text);
   }
-  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, handleCommaCallback, openCallHandoff, lock: () => block(true), fail: () => block(false) };
+  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, handleCommaCallback, openCallHandoff, saveDraft, lock: () => block(true), fail: () => block(false) };
 }

@@ -66,6 +66,7 @@ const DOWNLOAD_HEADERS = [
 const SHOWN_AT = new Map([
   // The front page reads the reply to a web sign-in from its own address.
   ["/signed-in", "/"],
+  ["/privacy", "/"],
   // Which app may open the links of this site. No file of the site has a name that begins with a dot.
   ["/.well-known/assetlinks.json", "/assetlinks.json"],
   // The files of the app are in a folder of this name.

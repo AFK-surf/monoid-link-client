@@ -46,6 +46,7 @@ for (const width of [1280, 390]) test("every corner is smooth at " + width, { ti
   await tap(".exit");
   await check("a question");
   await close();
+  if (await visible("#list-close")) await tap("#list-close");
   await tap("#app-me");
   assert(await visible(".avatar-grid"));
   await check("quick avatar selection");

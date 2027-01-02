@@ -183,6 +183,12 @@ function mapCommaBotError(status, bodyCode) {
     case "billing_refused":
     case "disabled":
     case "too_many_sessions":
+    case "expired":
+    case "invite_expired":
+    case "revoked":
+    case "invite_revoked":
+    case "room_ended":
+    case "invalid_invite":
       return bodyCode;
     default:
       break;
@@ -411,7 +417,7 @@ function validateToken(token) {
   return typeof token === "string" && token.length > 0 && !hasControlOrWhitespace(token);
 }
 
-async function commaAuthedFetch({ commaOrigin, token, method, path, body, fetchImpl }) {
+async function commaAuthedFetch({ commaOrigin, token, method, path, body, fetchImpl, signal }) {
   const origin = validateHttpsOrLoopbackOrigin(commaOrigin);
   if (!origin) {
     return { ok: false, status: 0, error: "invalid_origin", data: null };
@@ -430,6 +436,7 @@ async function commaAuthedFetch({ commaOrigin, token, method, path, body, fetchI
     referrerPolicy: "no-referrer",
     headers,
   };
+  if (signal) init.signal = signal;
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -437,7 +444,10 @@ async function commaAuthedFetch({ commaOrigin, token, method, path, body, fetchI
   let resp;
   try {
     resp = await fetchImpl(`${origin}${path}`, init);
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || err?.name === "AbortError") {
+      return { ok: false, status: 0, error: "aborted", data: null };
+    }
     return { ok: false, status: 0, error: "network_error", data: null };
   }
   if (isRedirectResponse(resp)) {
@@ -467,6 +477,7 @@ export async function joinCommaBot({
   serverUrl = DEFAULT_SERVER_URL,
   botName = DEFAULT_BOT_NAME,
   fetchImpl = globalThis.fetch,
+  signal,
 } = {}) {
   if (!validateInvite(invite)) {
     return { ok: false, httpStatus: 0, error: "invalid_invite" };
@@ -486,6 +497,7 @@ export async function joinCommaBot({
       bot_name: typeof botName === "string" && botName.trim() ? botName.trim() : DEFAULT_BOT_NAME,
     },
     fetchImpl,
+    signal,
   });
   if (!res.ok) {
     const out = { ok: false, httpStatus: res.status, error: res.error };
@@ -509,6 +521,7 @@ export async function listCommaSessions({
   commaOrigin,
   token,
   fetchImpl = globalThis.fetch,
+  signal,
 } = {}) {
   const res = await commaAuthedFetch({
     commaOrigin,
@@ -516,6 +529,7 @@ export async function listCommaSessions({
     method: "GET",
     path: "/v1/comma/monoid-link/sessions",
     fetchImpl,
+    signal,
   });
   if (!res.ok) {
     return { ok: false, httpStatus: res.status, error: res.error };
@@ -532,6 +546,7 @@ export async function leaveCommaSession({
   token,
   sessionId,
   fetchImpl = globalThis.fetch,
+  signal,
 } = {}) {
   if (!validateSessionId(sessionId)) {
     return { ok: false, httpStatus: 0, error: "invalid_session_id" };
@@ -542,6 +557,7 @@ export async function leaveCommaSession({
     method: "DELETE",
     path: `/v1/comma/monoid-link/sessions/${encodeURIComponent(sessionId)}`,
     fetchImpl,
+    signal,
   });
   if (!res.ok) {
     return { ok: false, httpStatus: res.status, error: res.error };
@@ -560,6 +576,7 @@ export const COMMA_HOME_URL = "https://comma.surf";
 let activeSession = null;
 let pagehideBound = false;
 let sheetSeq = 0;
+let activeJoinAbort = null;
 
 function ensurePagehideCleanup() {
   if (pagehideBound || typeof globalThis.addEventListener !== "function") return;
@@ -620,6 +637,9 @@ export function commaWords(lang) {
     l === "zh" ? zh : l === "zh-TW" ? zhTW : l === "ja" ? ja : l === "ko" ? ko : en;
   return {
     title: tr("拉入我的 AI", "拉入我的 AI", "Add my AI", "自分の AI を追加", "내 AI 추가"),
+    replaceTitle: tr("更换 AI", "更換 AI", "Change AI", "AI を変える", "AI 바꾸기"),
+    replacingNote: tr("换入新 AI 后会断开当前 AI。", "換入新 AI 後會斷開目前 AI。", "Switching disconnects your current AI after the new one is ready. ",
+      "新しい AI の準備ができたら、現在の AI を切断します。", "새 AI가 준비되면 현재 AI 연결을 끊어요. "),
     addComma: tr("拉入 Comma", "拉入 Comma", "Add Comma", "Comma を追加", "Comma 추가"),
     signInAddComma: tr("登录后拉入 Comma", "登入後拉入 Comma", "Sign in to add Comma", "ログインして Comma を追加", "로그인하고 Comma 추가"),
     free: tr("Comma 新账号自带免费额度。", "Comma 新帳號附有免費額度。", "New Comma accounts include free credits. ",
@@ -641,14 +661,43 @@ export function commaWords(lang) {
       "Comma がこのチャットに参加するのを待っています。",
       "Comma가 이 대화에 참여하기를 기다리는 중이에요.",
     ),
+    cancelledCheck: tr(
+      "已取消等待。若 Comma 随后加入，可在聊天成员中将其移出。",
+      "已取消等待。若 Comma 隨後加入，可在聊天成員中將其移出。",
+      "Cancelled. If Comma still joins, you can remove it from chat details.",
+      "キャンセルしました。後で Comma が参加した場合は、チャット詳細から外せます。",
+      "취소했어요. 잠시 후 Comma가 참여하면 대화 정보에서 내보낼 수 있어요.",
+    ),
     creditsEmpty: tr(
-      "Comma 免费额度已用完。可前往 Comma 补充额度，或改用电脑上的本地 AI。",
-      "Comma 免費額度已用完。可前往 Comma 補充額度，或改用電腦上的本機 AI。",
-      "Comma free credits are used up. Top up on Comma, or use a local AI on your computer.",
-      "Comma の無料枠を使い切りました。Comma でクレジットを追加するか、パソコン上のローカル AI を使ってください。",
-      "Comma 무료 크레딧을 모두 사용했어요. Comma에서 크레딧을 충전하거나 컴퓨터의 로컬 AI를 사용해 주세요.",
+      "Comma 额度不足。可前往 Comma 补充额度，或改用电脑上的本地 AI。",
+      "Comma 額度不足。可前往 Comma 補充額度，或改用電腦上的本機 AI。",
+      "Insufficient Comma credits. Top up on Comma, or use a local AI on your computer.",
+      "Comma のクレジットが不足しています。Comma で追加するか、パソコン上のローカル AI を使ってください。",
+      "Comma 크레딧이 부족해요. Comma에서 충전하거나 컴퓨터의 로컬 AI를 사용해 주세요.",
+    ),
+    billingRefused: tr(
+      "Comma 计费校验未通过。请前往 Comma 检查账单或订阅状态，或改用本地 AI。",
+      "Comma 計費驗證未通過。請前往 Comma 檢查帳單或訂閱狀態，或改用本機 AI。",
+      "Comma couldn't verify billing. Check your billing status on Comma, or use a local AI.",
+      "Comma のお支払いを確認できませんでした。Comma で請求状況を確認するか、ローカル AI を使ってください。",
+      "Comma 결제 상태를 확인하지 못했어요. Comma에서 결제 상태를 확인하거나 로컬 AI를 사용해 주세요.",
+    ),
+    tooManySessions: tr(
+      "当前 Comma 会话数已达上限。请先关闭其他聊天里的 Comma 后重试，或改用本地 AI。",
+      "目前 Comma 工作階段數已達上限。請先關閉其他聊天裡的 Comma 後重試，或改用本機 AI。",
+      "Too many active Comma sessions. Remove Comma from another chat and try again, or use a local AI.",
+      "同時に参加できる Comma の上限に達しました。ほかのチャットから外して再試行するか、ローカル AI を使ってください。",
+      "동시에 참여할 수 있는 Comma 대화 한도에 도달했어요. 다른 대화에서 Comma를 내보낸 뒤 다시 시도하거나 로컬 AI를 사용해 주세요.",
+    ),
+    inviteExpired: tr(
+      "这个邀请链接已失效或聊天已结束。请重新打开聊天再试，或改用本地 AI。",
+      "這個邀請連結已失效或聊天已結束。請重新開啟聊天再試，或改用本機 AI。",
+      "This invitation is no longer valid or the chat has ended. Reopen the chat and try again, or use a local AI.",
+      "この招待リンクは無効か、チャットが終了しています。チャットを開き直すか、ローカル AI を使ってください。",
+      "이 초대 링크가 만료되었거나 대화가 종료되었어요. 대화를 다시 열거나 로컬 AI를 사용해 주세요.",
     ),
     topUp: tr("前往 Comma 补充额度", "前往 Comma 補充額度", "Top up on Comma", "Comma でクレジットを追加", "Comma에서 크레딧 충전"),
+    billingLink: tr("前往 Comma 检查账单", "前往 Comma 檢查帳單", "Check billing on Comma", "Comma で請求を確認", "Comma에서 결제 확인"),
     joinFailed: tr(
       "Comma 暂时没能加入这个聊天，请重试或改用本地 AI。",
       "Comma 暫時沒能加入這個聊天，請重試或改用本機 AI。",
@@ -710,8 +759,13 @@ function isCreditsError(code) {
   return code === "insufficient_credits";
 }
 
+function isExpiredError(code) {
+  return code === "expired" || code === "invite_expired" || code === "revoked" ||
+    code === "invite_revoked" || code === "room_ended" || code === "invalid_invite";
+}
+
 function renderPicker(view, hooks, w, onStartComma) {
-  view.setTitle(w.title);
+  view.setTitle(hooks.replacing ? w.replaceTitle : w.title);
   const primaryLabel = hasCommaSession() ? w.addComma : w.signInAddComma;
   const primary = makeBtn(primaryLabel, onStartComma, "primary");
   const secondary = makeBtn(w.copyLocal, () => hooks.copyLocalAi());
@@ -721,24 +775,32 @@ function renderPicker(view, hooks, w, onStartComma) {
     secondary.prepend(copy);
   }
   const note = makeEl("p", "", "hint");
-  note.append(hasCommaSession() ? "" : w.free, makeEl("span", w.local), w.encrypted);
+  note.append(hooks.replacing ? w.replacingNote : "", hasCommaSession() ? "" : w.free, makeEl("span", w.local), w.encrypted);
   view.body.replaceChildren(primary, secondary, note);
 }
 
-function renderBusy(view, w, label) {
-  view.setTitle(w.title);
+function renderBusy(view, w, label, replacing = false) {
+  view.setTitle(replacing ? w.replaceTitle : w.title);
   const note = makeEl("p", label, "hint");
   note.setAttribute("role", "status");
   view.body.replaceChildren(note);
 }
 
 function renderError(view, hooks, w, code, onRetry) {
-  view.setTitle(w.title);
+  view.setTitle(hooks.replacing ? w.replaceTitle : w.title);
   const credits = isCreditsError(code);
-  const msg = makeEl("p", credits ? w.creditsEmpty : w.joinFailed);
+  const billing = code === "billing_refused";
+  const tooMany = code === "too_many_sessions";
+  const expired = isExpiredError(code);
+  const text = credits ? w.creditsEmpty
+    : billing ? w.billingRefused
+      : tooMany ? w.tooManySessions
+        : expired ? w.inviteExpired
+          : w.joinFailed;
+  const msg = makeEl("p", text);
   const actions = makeEl("div", "", "choices");
-  if (credits) {
-    const link = makeEl("a", w.topUp, "primary");
+  if (credits || billing) {
+    const link = makeEl("a", credits ? w.topUp : w.billingLink, "primary");
     link.href = COMMA_HOME_URL;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
@@ -752,24 +814,38 @@ function renderError(view, hooks, w, code, onRetry) {
   view.body.replaceChildren(msg, actions);
 }
 
-async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate, sleepFn }) {
-  const options = { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate, sleepFn };
+function waitAbortable(ms, signal) {
+  return new Promise(resolve => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate, sleepFn, replaceLinkId = "" }) {
+  const options = { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate, sleepFn, replaceLinkId };
+  const targetReplaceId = replaceLinkId || hooks.replaceLinkId || "";
   let targetRoomId = hooks.roomId?.() || "";
   const stale = () => mySeq !== sheetSeq;
   const aborted = () => stale() || (targetRoomId !== "" && (hooks.roomId?.() || "") !== targetRoomId);
-  const sleep = sleepFn || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   if (!hasCommaSession()) {
     if (hooks.allowLogin?.() === false) return { ok: false, error: "draft" };
-    renderBusy(view, w, w.openingLogin);
+    renderBusy(view, w, w.openingLogin, hooks.replacing);
     try {
       const origin = hooks.pageOrigin || globalThis.location?.origin;
       const roomId = hooks.roomId?.() || "";
+      const pendingRoom = roomId ? { channel_id: roomId, ...(targetReplaceId ? { replace_link_id: targetReplaceId } : {}) } : null;
       const began = await beginCommaOAuth({
         pageOrigin: origin,
         inApp: false,
         storage,
         cryptoObj,
-        pendingRoom: roomId ? { channel_id: roomId } : null,
+        pendingRoom,
       });
       if (stale()) return { ok: false, error: "cancelled" };
       const go = navigate || (url => globalThis.location.assign(url));
@@ -781,7 +857,7 @@ async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serv
     }
   }
 
-  renderBusy(view, w, w.joining);
+  renderBusy(view, w, w.joining, hooks.replacing);
   const inviteData = await hooks.requestInvite();
   if (aborted()) return { ok: false, error: "cancelled" };
   if (!targetRoomId) targetRoomId = hooks.roomId?.() || "";
@@ -793,32 +869,52 @@ async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serv
 
   const sess = getCommaSession();
   const targetOrigin = commaOrigin || sess.commaOrigin;
+  const ac = new AbortController();
+  activeJoinAbort?.abort();
+  activeJoinAbort = ac;
+  const sleep = sleepFn || (ms => waitAbortable(ms, ac.signal));
   let joined;
   let provisioningRetries = 0;
-  for (;;) {
-    joined = await joinCommaBot({
-      commaOrigin: targetOrigin,
-      token: sess.token,
-      invite,
-      serverUrl: serverUrl || DEFAULT_SERVER_URL,
-      botName: DEFAULT_BOT_NAME,
-      fetchImpl,
-    });
-    if (aborted()) return { ok: false, error: "cancelled" };
-    if (
-      !joined.ok &&
-      joined.httpStatus === 503 &&
-      joined.error === "workspace_provisioning" &&
-      provisioningRetries < 4
-    ) {
-      provisioningRetries += 1;
-      await sleep((joined.retryAfterSeconds ?? 2) * 1000);
-      if (aborted()) return { ok: false, error: "cancelled" };
-      continue;
+  let joinSent = false;
+  try {
+    for (;;) {
+      joinSent = true;
+      joined = await joinCommaBot({
+        commaOrigin: targetOrigin,
+        token: sess.token,
+        invite,
+        serverUrl: serverUrl || DEFAULT_SERVER_URL,
+        botName: DEFAULT_BOT_NAME,
+        fetchImpl,
+        signal: ac.signal,
+      });
+      if (aborted()) {
+        if (joined.ok && joined.session_id) {
+          leaveCommaSession({ commaOrigin: targetOrigin, token: sess.token, sessionId: joined.session_id, fetchImpl }).catch(() => {});
+        } else if (joinSent && joined.error === "aborted") {
+          hooks.notice?.(w.cancelledCheck);
+        }
+        return { ok: false, error: "cancelled" };
+      }
+      if (
+        !joined.ok &&
+        joined.httpStatus === 503 &&
+        joined.error === "workspace_provisioning" &&
+        provisioningRetries < 4
+      ) {
+        provisioningRetries += 1;
+        await sleep((joined.retryAfterSeconds ?? 2) * 1000);
+        if (aborted()) return { ok: false, error: "cancelled" };
+        continue;
+      }
+      break;
     }
-    break;
+  } finally {
+    if (activeJoinAbort === ac) activeJoinAbort = null;
   }
   if (joined.ok) {
+    if (targetReplaceId) hooks.onReplaced?.(targetReplaceId);
+    else hooks.onReplaced?.();
     view.close();
     hooks.notice?.(joined.status === "pending_admit" ? w.pendingAdmit : w.joined);
     return joined;
@@ -834,11 +930,15 @@ async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serv
 
 export function cancelCommaSheet() {
   sheetSeq++;
+  if (activeJoinAbort) {
+    activeJoinAbort.abort();
+    activeJoinAbort = null;
+  }
 }
 
 export function openCommaSheet(hooks, options = {}) {
   const w = commaWords(hooks.lang);
-  const view = hooks.openPanel(w.title);
+  const view = hooks.openPanel(hooks.replacing ? w.replaceTitle : w.title);
   const mySeq = ++sheetSeq;
   const start = () => runJoinFlow(view, hooks, w, mySeq, options);
   renderPicker(view, hooks, w, start);
@@ -865,14 +965,18 @@ export async function handleCommaCallback(queryString, hooks, options = {}) {
     : typeof res.pendingRoom?.channel_id === "string"
       ? res.pendingRoom.channel_id
       : "";
+  const replaceLinkId = typeof res.pendingRoom?.replace_link_id === "string"
+    ? res.pendingRoom.replace_link_id
+    : "";
+  const flowExtra = replaceLinkId ? { replaceLinkId } : {};
   const makeRetry = (flowOptions) => {
     if (!pendingRoom) {
-      return () => runJoinFlow(view, hooks, w, mySeq, flowOptions);
+      return () => runJoinFlow(view, hooks, w, mySeq, { ...flowOptions, ...flowExtra });
     }
     const retryForRoom = () => {
       if (mySeq !== sheetSeq) return { ok: false, error: "cancelled" };
       if (hooks.selectRoom?.(pendingRoom) === true && hooks.roomId?.() === pendingRoom) {
-        return runJoinFlow(view, hooks, w, mySeq, flowOptions);
+        return runJoinFlow(view, hooks, w, mySeq, { ...flowOptions, ...flowExtra });
       }
       renderError(view, hooks, w, "room_not_found", retryForRoom);
       return { ok: false, error: "room_not_found" };
@@ -900,5 +1004,5 @@ export async function handleCommaCallback(queryString, hooks, options = {}) {
       return { ok: false, error: "room_not_found" };
     }
   }
-  return runJoinFlow(view, hooks, w, mySeq, { ...options, commaOrigin: res.commaOrigin });
+  return runJoinFlow(view, hooks, w, mySeq, { ...options, commaOrigin: res.commaOrigin, ...flowExtra });
 }

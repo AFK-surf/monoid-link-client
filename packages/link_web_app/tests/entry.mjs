@@ -2012,6 +2012,11 @@ pageTest("the first tap stays in the editor when the buttons arrive under the fi
         // A touch on the site opens the full editor only on release.
         // Both routes must now match the original full-size field.
         assert.deepEqual(await read(rect), full);
+        if (path === "/join") {
+          assert.equal(await read("document.activeElement.id"), "dialog-close");
+          await tap("#dialog-close", undefined, undefined, true);
+          await tap("#ime", undefined, undefined, true);
+        }
         await type("K");
         assert.equal(await read("document.activeElement.id"), "ime");
         assert.equal(await read("document.getElementById('ime').value"), "K");
@@ -2140,6 +2145,10 @@ for (const [page, route, width, retry] of [
       assert.deepEqual(requests.filter(url => avatars.includes(url)), [avatars[avatarFor("guest")]]);
       await cdp("Network.enable");
       await cdp("Network.setBlockedURLs", { urls: ["*/assets/*"] });
+      if (route === "/join") {
+        assert(await read("document.querySelector('#chat-dialog').open"), "bare /join shows incomplete link dialog");
+        await tap("#dialog-close");
+      }
       await tap("#app-me");
       await tap("#account-privacy");
       assert.equal(await read("!!document.querySelector('#dialog-body a')"), !!android, "Me leads to the app once there is one");

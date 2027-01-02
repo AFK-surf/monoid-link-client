@@ -37,6 +37,9 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
         if (joinMode === "fail") {
           return new Response(JSON.stringify({ error: "too_many_sessions" }), { status: 429, headers: { "Content-Type": "application/json" } });
         }
+        if (joinMode === "server") {
+          return new Response(JSON.stringify({ error: "server_error" }), { status: 500, headers: { "Content-Type": "application/json" } });
+        }
         return new Response(JSON.stringify({ session_id: "cs_1", status: "joined" }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return origFetch(url, init);
@@ -104,17 +107,29 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
   await c.tap("#copy-ai");
   await waitFor('document.querySelector("#chat-dialog").open && document.querySelectorAll("#dialog-body button").length === 2');
   await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
-  await waitFor('document.querySelector("#dialog-body").textContent.includes("Comma 免费额度已用完")');
+  await waitFor('document.querySelector("#dialog-body").textContent.includes("Comma 额度不足")');
   const creditText = await c.read('document.querySelector("#dialog-body").textContent');
-  assert.match(creditText, /Comma 免费额度已用完/);
+  assert.match(creditText, /Comma 额度不足/);
   assert.equal(await c.read('document.querySelector("#dialog-body a").href'), "https://comma.surf/");
   assert.equal(await c.read('document.querySelector("#dialog-body a").className'), "primary");
   assert.equal(await c.read('document.querySelector("#dialog-body button").textContent'), "改用本地 AI");
   assert.doesNotMatch(await c.read('document.querySelector("#ai-status").textContent'), /没复制成/);
 
-  // Generic error fallback with retry.
+  // too_many_sessions shows session cap copy with retry.
   await c.read('document.querySelector("#chat-dialog").close()');
   await c.read('joinMode = "fail"');
+  await c.tap("#copy-ai");
+  await waitFor('document.querySelector("#chat-dialog").open && document.querySelectorAll("#dialog-body button").length === 2');
+  await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
+  await waitFor('document.querySelector("#dialog-body").textContent.includes("当前 Comma 会话数已达上限")');
+  const capText = await c.read('document.querySelector("#dialog-body").textContent');
+  assert.match(capText, /当前 Comma 会话数已达上限/);
+  const capBtns = await c.read('[...document.querySelectorAll("#dialog-body button")].map(b => b.textContent)');
+  assert.deepEqual(capBtns, ["重试", "改用本地 AI"]);
+
+  // Generic error fallback with retry.
+  await c.read('document.querySelector("#chat-dialog").close()');
+  await c.read('joinMode = "server"');
   await c.tap("#copy-ai");
   await waitFor('document.querySelector("#chat-dialog").open && document.querySelectorAll("#dialog-body button").length === 2');
   await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
@@ -318,6 +333,7 @@ test("a Comma callback waits for the profile to close, runs once and cannot surv
   for (const clear of [false, true]) {
     await mount({ assets: { comma: "/comma.mjs" } });
     await resume();
+    if (await visible("#list-close")) await tap("#list-close");
     await read(`(async () => {
       const m = await import("/comma.mjs");
       const { state } = await m.beginCommaOAuth({ pageOrigin: location.origin, pendingRoom: { channel_id: "old" } });

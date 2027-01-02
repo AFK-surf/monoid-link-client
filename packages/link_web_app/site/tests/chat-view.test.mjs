@@ -1328,7 +1328,7 @@ test("long names leave both actions on the bar with a centered heading at large 
       const result = await read(`(() => {
         const heading = document.querySelector("${selector}").getBoundingClientRect();
         const bar = document.querySelector("#chat-bar").getBoundingClientRect();
-        const button = document.querySelector("#app-me");
+        const button = document.querySelector("#profile");
         const reachable = el => {
           const r = el.getBoundingClientRect();
           return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
@@ -1393,6 +1393,7 @@ test("desktop chats open centered in one column and keep reading position when o
   const before = await anchor();
   assert(before && Number(before[0]) > 1 && Number(before[0]) < 40, String(before));
 
+  if (await visible("#list-close")) await tap("#list-close");
   await tap("#app-me");
   assert(await visible(".avatar-grid"));
   await tap(".avatar-grid button:last-child");

@@ -84,6 +84,19 @@ test("the list opens on demand and a pending removal survives closing it", { tim
     assert.match(await read(`pick("${selector}").getAttribute("aria-describedby")`), /\bdevice-effect\b/);
   }
   assert.equal(await read('document.activeElement.innerText'), "取消");
+  assert(await read('pick("#chat-dialog").classList.contains("quiet-focus")'), "mouse open suppresses initial focus ring");
+  const btns = await read(`(() => {
+    const [a, b] = [...document.querySelectorAll(".unlink .choices button")].map(x => {
+      const r = x.getBoundingClientRect();
+      return { text: x.textContent, left: r.left, h: r.height, cls: x.className };
+    });
+    return { a, b };
+  })()`);
+  assert.equal(btns.a.text, "取消");
+  assert.equal(btns.b.text, "移出");
+  assert.equal(btns.b.cls, "danger");
+  assert(btns.a.left < btns.b.left, "cancel on left, remove on right");
+  assert(Math.abs(btns.a.h - 36) < 1 && Math.abs(btns.b.h - 36) < 1, "36px equal height");
   await key("Enter", 13);
   await frame();
   assert.deepEqual(await read("calls"), []);

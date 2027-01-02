@@ -92,7 +92,7 @@ test("opening / with existing chats defaults to New Chat on both desktop and mob
   await frame();
   assert(!await read('document.getElementById("conversation").classList.contains("blank")'));
   assert.equal(await read('document.getElementById("chat-title").innerText'), "Maya");
-  assert(await visible("#app-me"));
+  assert(!await visible("#app-me"));
   assert.match(await read('document.getElementById("messages").innerText'), /See you at 3/);
   assert(await read('document.getElementById("chat-list").open && !document.getElementById("chat-list").matches(":modal")'));
   assert.equal(await read('document.querySelector("#rooms button[aria-current]")?.getAttribute("aria-label")'), "Maya");

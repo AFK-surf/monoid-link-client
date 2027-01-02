@@ -56,7 +56,7 @@ export async function chat(t) {
   });
   async function mount({
     width = 1280, joining = false, before = "", lang = "zh", safari = false, home = false,
-    deviceScaleFactor, assets = {},
+    deviceScaleFactor, assets = {}, bareJoin = false, openPrivacy = false,
   } = {}) {
     await open(width, home ? "/index.html" : "/", deviceScaleFactor);
     // Wait for the browser to autofocus the editor before typing into the
@@ -84,6 +84,7 @@ export async function chat(t) {
       window.chat = mountChat({
         root: document.querySelector("#app"), composer: editor, lang: ${JSON.stringify(lang)}, joining: ${joining}, safari: ${safari},
         site: document.getElementById("site"), startOnSite: ${home && !joining}, assets: ${JSON.stringify(assets)},
+        bareJoin: ${bareJoin}, openPrivacy: ${openPrivacy},
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); return true; },
         copy: async text => { window.activeCopy = navigator.userActivation.isActive; copied.push(text); return true; },
       });

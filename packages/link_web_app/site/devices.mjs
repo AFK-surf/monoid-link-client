@@ -99,7 +99,7 @@ function describe(rows, lang, word) {
 
 // The host owns the native dialog and the roster. A refresh invalidates old
 // buttons. A confirmation stays open only for the same, still removable row.
-export function showDevices({ body, lang, words, rows, back, remove, clicks }) {
+export function showDevices({ body, lang, words, rows, back, remove, clicks, quietFocus }) {
   const dialog = body.closest("dialog");
   const title = dialog.querySelector("#dialog-title");
   const index = ["zh", "zh-TW", "en", "ja", "ko"].indexOf(lang);
@@ -140,11 +140,18 @@ export function showDevices({ body, lang, words, rows, back, remove, clicks }) {
       send(asking, yes);
     };
     cancel.onclick = () => { if (body.contains(cancel)) list(item.row.id); };
-    actions.append(yes, cancel);
+    actions.append(cancel, yes);
     body.replaceChildren(identity, detail, actions);
     dialog.scrollTop = 0;
     clicks.shown();
-    cancel.focus({ preventScroll: true });
+    if (quietFocus) quietFocus(cancel);
+    else {
+      dialog.classList.add("quiet-focus");
+      cancel.focus({ preventScroll: true });
+      const wake = () => dialog.classList.remove("quiet-focus");
+      cancel.addEventListener("keydown", wake, { once: true });
+      cancel.addEventListener("blur", wake, { once: true });
+    }
   }
 
   function list(focus) {

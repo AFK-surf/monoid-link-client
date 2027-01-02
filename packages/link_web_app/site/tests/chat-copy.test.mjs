@@ -335,7 +335,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await localAI();
     assert.equal(await hint(), copied);
     await wait(3300);
-    assert.equal(await hint(), "已复制，还在确认，先别粘贴");
+    assert.equal(await hint(), "已复制，正在等待服务端确认链接，请稍候再粘贴");
     await known("first-chat", "id of first-chat");
     assert.equal(await hint(), copied);
   });
@@ -660,7 +660,14 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     await mount();
     await emit("HydrateLink", { ...myAI, channel_id: first, may_remove: true });
     const change = async () => {
-      for (const s of ["#more", "#dialog-body .member", "#dialog-body button:first-child", ".choices .danger"]) await tap(s);
+      for (const s of ["#more", "#dialog-body .member", "#dialog-body button:first-child"]) await tap(s);
+      await read(`new Promise((ok, no) => {
+        let n = 0;
+        const f = () => document.querySelector("#dialog-title")?.textContent === "更换 AI" ? ok()
+          : ++n > 120 ? no(Error("picker timeout")) : setTimeout(f, 20);
+        f();
+      })`);
+      await tap("#dialog-body button:nth-child(2)");
     };
     const removed = () => commands("DisconnectLink");
     await run('delayed = "words for first-chat"; document.execCommand = () => false');
