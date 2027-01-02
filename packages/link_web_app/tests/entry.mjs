@@ -23,6 +23,8 @@ import { makeTransport } from "../site/transport.mjs";
 const dist = process.env.LINK_WEB_DIST || fileURLToPath(new URL("../dist/", import.meta.url));
 const file = path => readFileSync(join(dist, path));
 const limit = 300_000;
+// `link_web_pair.wasm` only loads for signed-in AFK ID, multi-device sync, or IM; unregistered guests never load it.
+const signedInLimit = 350_000;
 // The app this site was built with, or `null` while there is none.
 const android = JSON.parse(readFileSync(new URL("../android.json", import.meta.url), "utf8"));
 
@@ -2202,7 +2204,7 @@ for (const [page, route, width, retry] of [
       t.diagnostic(script + " with sync after idle: " + (sync + idle) + " bytes (Brotli)");
       assert(bytes <= limit, page + " and " + script + " need " + bytes + " bytes, limit " + limit);
       assert(bytes + idle <= limit, page + " and " + script + " need " + (bytes + idle) + " bytes, limit " + limit);
-      assert(sync <= limit, page + " and " + script + " with sync need " + sync + " bytes, limit " + limit);
+      assert(sync <= signedInLimit, page + " and " + script + " with sync need " + sync + " bytes, limit " + signedInLimit);
     }
 
     const requests = [];
