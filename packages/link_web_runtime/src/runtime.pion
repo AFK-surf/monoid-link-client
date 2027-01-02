@@ -1229,6 +1229,10 @@ fn ws_text(page : WebPage, id : Int, text : String, came_ms : Int64) -> Unit {
       read_my_name(r)
       read_my_chain(r)
     }
+    if is_signed_in_monoid(r.state) {
+      sync_im_friends(r)
+      sync_inbox(r)
+    }
     r.put_out_refused.clear()
     r.mend_tried.clear()
     tell_devices(r.page)
@@ -1272,6 +1276,8 @@ fn ws_text(page : WebPage, id : Int, text : String, came_ms : Int64) -> Unit {
     read_my_chain(r)
   } else if kind == "own_state" {
     own_in_step(r)
+  } else if kind == "inbox" && is_signed_in_monoid(r.state) {
+    handle_ws_inbox_frame(r, j)
   } else if kind == "account_ring" {
     is_rung(r, j, came_ms)
   } else if kind == "account_ring_over" {
@@ -1388,8 +1394,8 @@ fn people_of(r : WebRuntime, ch : StoredChannel) -> ImmArray[link_ui::ChatPerson
 fn channel_told(ch : StoredChannel, people : ImmArray[link_ui::ChatPerson], over : link_ui::ChatEnd) -> link_ui::ChannelRecoverability {
   link_ui::ChannelRecoverability::{
     channel_id: ch.channel_id,
-    // The people and the task name a chat. Never offer an old title or part of an id as its name.
-    channel_name: "",
+    // For group chats show the group title; for pair chats people and task name it.
+    channel_name: if ch.chat_type == "group" { ch.title } else { "" },
     current_epoch: if ch.current_epoch > 0L { ch.current_epoch } else { 1L },
     recoverable_from_epoch: if ch.join_epoch > 0L { ch.join_epoch } else { 1L },
     recoverable: true,
@@ -1409,6 +1415,12 @@ fn channel_told(ch : StoredChannel, people : ImmArray[link_ui::ChatPerson], over
 
 fn emit_channel_with(r : WebRuntime, ch : StoredChannel, people : ImmArray[link_ui::ChatPerson], over : link_ui::ChatEnd) -> Unit {
   (r.emit)(link_ui::Ev::HydrateChannel(channel_told(ch, people, over)))
+  if ch.chat_type != "pair" {
+    (r.emit)(link_ui::Ev::ChannelChatType(ch.channel_id, link_ui::parse_chat_type(ch.chat_type)))
+  }
+  if ch.read_seq > 0L {
+    (r.emit)(link_ui::Ev::ChannelReadUpdated(ch.channel_id, ch.read_seq))
+  }
   tell_unseen(r, ch)
   tell_task(r, ch)
   if ch.order_doubt {
@@ -3760,7 +3772,9 @@ fn claim_unseen_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) 
             Some(c) => c
             None => { remove_str(r.pending_claims, cid); on_done(false); return () }
           }
-          let bundle = match verify_new_chat_for_claim(cid, entries_json, chains, my_chain) {
+          let info_chat_type = info.get_str("chat_type").unwrap_or("pair")
+          let allow_im_member_add = info_chat_type == "direct" || info_chat_type == "group"
+          let bundle = match verify_new_chat_for_claim(cid, entries_json, chains, my_chain, allow_member_add=allow_im_member_add) {
             Ok(b) => b
             Err(err_msg) => {
               remove_str(r.pending_claims, cid)
@@ -3777,6 +3791,10 @@ fn claim_unseen_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) 
           let (signed_uid, signed_root, signed_name, _) = signed_peer_info_from_roster(rs, entries_json, my_root)
           let ch = StoredChannel::{
             ..StoredChannel::bare(cid),
+            title: info.get_str("title").unwrap_or(""),
+            for_join_link: info.get_bool("for_join_link").unwrap_or(rs.join_link is Some(_)),
+            chat_type: info.get_str("chat_type").unwrap_or("pair"),
+            read_seq: json_get_i64_any(info, "read_seq"),
             made_by_me: link_core::ct_bytes_eq(bundle.creator_root_id, my_root),
             creator_root_id_b64: b64u(bundle.creator_root_id),
             peer_user_id: signed_uid,
@@ -4092,6 +4110,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
       }
       let info = json::parse(info_body).unwrap_or(json::Json::null())
       emit_channel_meeting_from_info(r, cid, info)
+      if r.state.find_channel(cid) is Some(ch_meta) { apply_channel_im_meta(r, ch_meta, info) }
       run_full_roster_sync(info)
     })
     return ()
@@ -4122,6 +4141,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
     }
     let info = json::parse(fs.info_body).unwrap_or(json::Json::null())
     emit_channel_meeting_from_info(r, cid, info)
+    if r.state.find_channel(cid) is Some(ch_meta) { apply_channel_im_meta(r, ch_meta, info) }
     let srv_rseq = json_get_i64_any(info, "roster_seq")
     let srv_rhead = info.get_str("roster_head").unwrap_or("")
     let ch = match r.state.find_channel(cid) {
@@ -4710,6 +4730,7 @@ fn fetch_live_roster_for_write(
   cid : String,
   on_ok : (json::Json, VerifiedRosterBundle, Array[link_core::VerifiedMemberChain], StoredChannel) -> Unit,
   on_err : (Int, String) -> Unit,
+  extra_uid~ : String = "",
 ) -> Unit {
   let ch = match r.state.find_channel(cid) {
     Some(c) => c
@@ -4732,6 +4753,9 @@ fn fetch_live_roster_for_write(
       }
       let entries_json = json::parse(roster_body).unwrap_or(json::Json::null()).get_array("roster_entries").unwrap_or([])
       let member_uids = collect_roster_member_uids(r.state.user_id, ch.peer_user_id, info, entries_json)
+      if extra_uid != "" && !has_str(member_uids, extra_uid) {
+        member_uids.push(extra_uid)
+      }
       let prior_rs = find_verified_roster(r, cid)
       let expected_roots = collect_expected_member_roots(r.state, ch.peer_user_id, ch.peer_root_id_b64, prior_rs)
       let obs_kc_seqs = observed_roster_kc_seqs_from_json(entries_json, prior_rs)
@@ -4784,12 +4808,19 @@ fn commit_roster_change(
     on_err(409, "roster conflict")
     return ()
   }
+  let add_uid = match change { RosterChangeKind::AddPerson(uid, _) => uid; _ => "" }
   fetch_live_roster_for_write(r, cid, fn(info : json::Json, bundle : VerifiedRosterBundle, chains : Array[link_core::VerifiedMemberChain], ch : StoredChannel) -> Unit {
     let rs = bundle.roster
     let my_root = b64u_or_empty(r.state.root_id_b64)
     match change {
       RosterChangeKind::RemovePerson(_, root) => {
         if !is_root_member_here(rs, root) {
+          on_ok(rs)
+          return ()
+        }
+      }
+      RosterChangeKind::AddPerson(_, root) => {
+        if is_root_member_here(rs, root) {
           on_ok(rs)
           return ()
         }
@@ -4874,9 +4905,9 @@ fn commit_roster_change(
           return ()
         }
       }
-      // (with a person gone there is nobody left to come in by the link)
+      // (with a person gone or added on a group chat there is no join link)
       let for_link = match change {
-        RosterChangeKind::RemovePerson(_, _) => Ok([])
+        RosterChangeKind::RemovePerson(_, _) | RosterChangeKind::AddPerson(_, _) => Ok([])
         _ => new_key_for_link(next_rs, new_k_epoch, now_ms, r.page.randoms())
       }
       let for_link = match for_link {
@@ -4965,7 +4996,7 @@ fn commit_roster_change(
         }
       }
       match change {
-        RosterChangeKind::RemovePerson(_, _) | RosterChangeKind::EpochRotate => {
+        RosterChangeKind::RemovePerson(_, _) | RosterChangeKind::AddPerson(_, _) | RosterChangeKind::EpochRotate => {
           api_request(r, "POST", "/api/v1/channels/" + cid + "/roster", append_body, true, true, fn(st : Int, resp : String) -> Unit {
             handle_resp(st, resp, false, false, "")
           })
@@ -4982,7 +5013,7 @@ fn commit_roster_change(
         }
       }
     })
-  }, on_err)
+  }, on_err, extra_uid=add_uid)
 }
 
 fn leave_channel_full(
@@ -5100,12 +5131,18 @@ fn remove_person_full(
       ch.pending_op = ""
       let next_people = build_room_people(next_rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name)
       let my_who = who_for_root(next_people, my_root)
-      let end_state = link_ui::ChatEnd::PersonRemoved(my_who, who_for_root(next_people, target_root))
+      let end_state = if ch.chat_type == "group" && next_rs.members.length() >= 2 {
+        link_ui::ChatEnd::GoesOn
+      } else {
+        link_ui::ChatEnd::PersonRemoved(my_who, who_for_root(next_people, target_root))
+      }
       store_chat_end_on_channel(ch, end_state)
       r.state.upsert_channel(ch)
       save_state(r)
       emit_channel_with(r, ch, chat_people_imm(next_people), end_state)
-      (r.emit)(link_ui::Ev::ChatOver(cid, end_state))
+      if end_state != link_ui::ChatEnd::GoesOn {
+        (r.emit)(link_ui::Ev::ChatOver(cid, end_state))
+      }
       (r.emit)(link_ui::Ev::ChatUndone(cid, link_ui::Undone::Nothing))
       on_ok()
     }, fn(st : Int, resp : String) -> Unit {
@@ -6559,7 +6596,7 @@ fn gave_out(r : WebRuntime, what : link_ui::GivenOut) -> Unit {
 }
 
 /// Reads all chats of `r` anew, and tells the server of those it does not have. (`finish_sync` says when they are read.)
-fn refresh_all(r : WebRuntime) -> Unit {
+fn refresh_all(r : WebRuntime, sync_inbox_too~ : Bool = true) -> Unit {
   r.refresh_all_pending = []
   r.refresh_all_ok = true
   for ch in r.state.channels.copy() { if ch.is_begun() { tells_of(r, ch) } }
@@ -6568,6 +6605,12 @@ fn refresh_all(r : WebRuntime) -> Unit {
       if ch.channel_id != "" && !ch.is_begun() && !has_str(r.refresh_all_pending, ch.channel_id) {
         r.refresh_all_pending.push(ch.channel_id)
       }
+    }
+  }
+  if is_signed_in_monoid(r.state) {
+    sync_im_friends(r)
+    if sync_inbox_too {
+      sync_inbox(r)
     }
   }
   if r.refresh_all_pending.length() == 0 {
@@ -6591,6 +6634,9 @@ fn handle_cmd(page : WebPage, cmd : link_ui::Cmd) -> Unit {
     return ()
   }
   let r = self_for(page, cmd)
+  if requires_monoid_account(cmd) {
+    return handle_im_cmd(r, cmd)
+  }
   match cmd {
     link_ui::Cmd::SetDisplayName(dn) => {
       match link_ui::check_display_name(dn) {

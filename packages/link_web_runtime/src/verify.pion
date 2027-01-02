@@ -18,6 +18,7 @@ pub enum RosterChangeKind {
   RemoveAi(String)
   WithdrawInvite(String)
   RemovePerson(String, Bytes)
+  AddPerson(String, Bytes)
   EpochRotate
 }
 
@@ -866,6 +867,12 @@ pub fn build_signed_roster_change(
       root,
       "",
     )
+    RosterChangeKind::AddPerson(uid, root) => (
+      link_core::RosterEntryKind::MemberAdd,
+      link_core::RosterPayload::{ ..base, member_user_id: Some(uid), member_root_id: Some(root) },
+      Bytes::new(0),
+      "",
+    )
     RosterChangeKind::EpochRotate => (
       link_core::RosterEntryKind::EpochRotate,
       base,
@@ -1114,7 +1121,7 @@ pub fn signed_peer_info_from_roster(
       Ok(v) => v
       Err(_) => continue
     }
-    if entry.kind is link_core::RosterEntryKind::MemberJoin {
+    if entry.kind is link_core::RosterEntryKind::MemberJoin || entry.kind is link_core::RosterEntryKind::MemberAdd {
       let m_root = match entry.payload.member_root_id {
         Some(r) => r
         None => continue
@@ -2149,6 +2156,7 @@ pub fn verify_new_chat_for_claim(
   entries_json : Array[json::Json],
   chains : Array[link_core::VerifiedMemberChain],
   my_chain : link_core::PersonChainState,
+  allow_member_add~ : Bool = false,
 ) -> Result[VerifiedRosterBundle, String] {
   if my_chain.root_id.length() != 32 {
     return Err("CLAIM_REJECTED: invalid my_chain root_id")
@@ -2159,6 +2167,7 @@ pub fn verify_new_chat_for_claim(
   }
   let mut saw_my_join_or_create = false
   let mut saw_their_word = false
+  let mut saw_added_me = false
   for ej in entries_json {
     let raw = match base64::url_decode_no_pad(ej.get_str("entry_b64").unwrap_or("")) {
       Ok(b) => b
@@ -2167,6 +2176,14 @@ pub fn verify_new_chat_for_claim(
     let e = match link_core::roster_entry_from_cbor_bytes(raw) {
       Ok(v) => v
       Err(err) => return Err("CLAIM_REJECTED: " + link_core::core_error_message(err))
+    }
+    if e.kind is link_core::RosterEntryKind::MemberAdd && bundle.roster.join_link is None {
+      match e.payload.member_root_id {
+        Some(mr) if mr.length() == 32 && link_core::ct_bytes_eq(mr, my_chain.root_id) => {
+          saw_added_me = true
+        }
+        _ => ()
+      }
     }
     if !(e.actor_kind is link_core::RosterActorKind::Device) ||
       e.actor_root_id.length() != 32 ||
@@ -2197,11 +2214,136 @@ pub fn verify_new_chat_for_claim(
       saw_their_word = true
     }
   }
+  if saw_my_join_or_create && saw_their_word {
+    return Ok(bundle)
+  }
+  if allow_member_add && saw_added_me && !saw_my_join_or_create {
+    return Ok(bundle)
+  }
   if !saw_my_join_or_create {
     return Err("CLAIM_REJECTED: roster lacks ChannelCreate or MemberJoin signed by my_chain")
   }
-  if !saw_their_word {
-    return Err("CLAIM_REJECTED: all my_chain signatures come from revoked devices")
+  Err("CLAIM_REJECTED: all my_chain signatures come from revoked devices")
+}
+
+/// True only when server-authoritative account type is `"monoid"` (signed-in AFK ID).
+pub fn is_signed_in_monoid(st : WebState) -> Bool {
+  st.account_type == "monoid"
+}
+
+/// Commands strictly restricted to signed-in AFK ID accounts (blocked locally for Guests).
+pub fn requires_monoid_account(cmd : link_ui::Cmd) -> Bool {
+  match cmd {
+    link_ui::Cmd::LookupHandle(_)
+    | link_ui::Cmd::SetHandle(_)
+    | link_ui::Cmd::SendFriendRequest(_)
+    | link_ui::Cmd::AcceptFriendRequest(_, _)
+    | link_ui::Cmd::DeclineFriendRequest(_)
+    | link_ui::Cmd::RemoveFriend(_)
+    | link_ui::Cmd::CreateFriendInvite
+    | link_ui::Cmd::AcceptFriendInvite(_)
+    | link_ui::Cmd::OpenDirectChat(_)
+    | link_ui::Cmd::CreateGroupChat(_, _)
+    | link_ui::Cmd::AddGroupMembers(_, _)
+    | link_ui::Cmd::RenameChannel(_, _)
+    | link_ui::Cmd::MarkChannelRead(_, _) => true
+    _ => false
   }
-  Ok(bundle)
+}
+
+/// Validate a group channel title (trimmed, 1..120 chars, no control/bidi chars).
+pub fn check_group_title(raw : String) -> Option[String] {
+  let clean = raw.trim().to_string()
+  if clean.length() < 1 || clean.length() > 120 {
+    return None
+  }
+  for cp in link_core::text_cps(clean) {
+    if cp < 0x20 || cp == 0x7F {
+      return None
+    }
+  }
+  Some(clean)
+}
+
+/// Build signed `channel.create` (epoch 1) + sequential `member.add` entries sharing epoch 1
+/// and the same `epoch_key_commit`, chained by `entry_hash`. Returns:
+/// `(create_entry, create_hash, initial_adds, final_roster, epoch_recipients)`.
+pub fn build_signed_im_channel_create(
+  channel_id : String,
+  owner_user_id : String,
+  owner_device_id : String,
+  owner_root : Bytes,
+  owner_kc_seq : Int64,
+  sk_sign : Bytes,
+  k_epoch : Bytes,
+  extra_members : Array[(String, Bytes)],
+  chains : Array[link_core::VerifiedMemberChain],
+  now_ms : Int64,
+) -> Result[(link_core::RosterEntry, Bytes, Array[(link_core::RosterEntry, Bytes)], link_core::RosterState, Array[link_core::EpochRecipient]), String] {
+  let commit = core_err(link_core::compute_epoch_key_commit(channel_id, 1L, k_epoch))?
+  let z32 = zeros(32)
+  let z64 = zeros(64)
+  let mut prev_hash = z32
+  let mut create_entry_opt : Option[link_core::RosterEntry] = None
+  let mut create_hash = z32
+  let mut roster_opt : Option[link_core::RosterState] = None
+  let adds : Array[(link_core::RosterEntry, Bytes)] = []
+  let total = extra_members.length() + 1
+  for idx in 0..<total {
+    let is_create = idx == 0
+    let (m_uid, m_root) = if is_create { (owner_user_id, owner_root) } else { extra_members[idx - 1] }
+    let payload = if is_create {
+      link_core::RosterPayload::{
+        ..link_core::RosterPayload::empty(),
+        channel_kind: Some(link_core::ChannelKind::Chat),
+        epoch_key_commit: Some(commit),
+        member_user_id: Some(m_uid),
+        member_root_id: Some(m_root),
+      }
+    } else {
+      link_core::RosterPayload::{
+        ..link_core::RosterPayload::empty(),
+        epoch_key_commit: Some(commit),
+        member_user_id: Some(m_uid),
+        member_root_id: Some(m_root),
+        anchor_seq: Some(0L),
+        anchor_msg_hash: Some(z32),
+      }
+    }
+    let unsigned = link_core::RosterEntry::{
+      channel_id,
+      roster_seq: idx.to_int64(),
+      prev_hash,
+      kind: if is_create { link_core::RosterEntryKind::ChannelCreate } else { link_core::RosterEntryKind::MemberAdd },
+      epoch_id: 1L,
+      actor_kind: link_core::RosterActorKind::Device,
+      actor_root_id: owner_root,
+      actor_id: owner_device_id,
+      actor_keychain_seq: owner_kc_seq,
+      payload,
+      created_at_ms: now_ms,
+      sig: z64,
+    }
+    let entry = core_err(link_core::sign_roster_entry(unsigned, sk_sign))?
+    let h = core_err(link_core::roster_entry_hash(entry))?
+    if is_create {
+      roster_opt = Some(core_err(link_core::init_roster(channel_id, entry, chains))?)
+      create_entry_opt = Some(entry)
+      create_hash = h
+    } else {
+      match roster_opt {
+        Some(rs) => roster_opt = Some(core_err(link_core::apply_roster_entry(rs, entry, chains))?)
+        None => return Err("missing roster")
+      }
+      adds.push((entry, h))
+    }
+    prev_hash = h
+  }
+  match (create_entry_opt, roster_opt) {
+    (Some(ce), Some(rs)) => {
+      let recips = core_err(link_core::derive_epoch_recipients(rs, chains, now_ms, min_suite=link_core::suite_id_v2))?
+      Ok((ce, create_hash, adds, rs, recips))
+    }
+    _ => Err("empty roster")
+  }
 }

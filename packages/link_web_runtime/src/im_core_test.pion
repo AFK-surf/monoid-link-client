@@ -1,0 +1,383 @@
+// Tests for IM phase 1 core wiring in `link_web_runtime`:
+// - Hard local Guest gate (zero HTTP requests for signed-in-only commands)
+// - OpenDirectChat first create + `existing: true` dedup
+// - 3-person CreateGroupChat E2EE mutual decrypt + AddGroupMembers (epoch 2) + RemovePerson kick (epoch 3 blinds kicked)
+// - RenameChannel (`PATCH /api/v1/channels/:id`)
+// - MarkChannelRead monotonic dedup + GET /api/v1/me/inbox + WS inbox frames + `resync_required: true`
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+fn mk_box_rand(tag : Int) -> Bytes {
+  link_core::concat_all([mk_seed(tag), mk_seed(tag + 500)])
+}
+
+fn im_test_mk_member(
+  uid : String,
+  dev_id : String,
+  tag : Int,
+  now : Int64,
+) -> (link_core::PersonKeyChainEntry, link_core::PersonChainState, Bytes, Bytes, Bytes) {
+  let (entry, ed_sk, _) = mk_genesis(dev_id, tag, now)
+  let chain = must_core(link_core::init_person_chain(entry), "init chain")
+  let sk_box = mk_seed(tag + 10)
+  let pk_box = must_core(link_core::box_public_key(sk_box), "pk box")
+  (entry, chain, ed_sk, sk_box, pk_box)
+}
+
+fn im_test_signed_device(
+  w : SiWorld,
+  uid : String,
+  dev_id : String,
+  tag : Int,
+  now : Int64,
+) -> (SiDevice, WebRuntime, Array[link_ui::Ev], link_core::PersonKeyChainEntry, link_core::PersonChainState) {
+  let (entry, chain, ed_sk, sk_box, pk_box) = im_test_mk_member(uid, dev_id, tag, now)
+  let d = w.device("web", false)
+  let evs : Array[link_ui::Ev] = []
+  d.hears_of = fn(ev : link_ui::Ev) -> Unit { evs.push(ev) }
+  let st = WebState::empty()
+  st.user_id = uid
+  st.account_type = "monoid"
+  st.in_account = true
+  st.session_token = "session of " + dev_id
+  st.device_id = dev_id
+  st.sk_device_sign_b64 = b64u(ed_sk)
+  st.pk_device_sign_b64 = b64u(chain.active_devices()[0].pk_device_sign)
+  st.sk_device_box_b64 = b64u(sk_box)
+  st.pk_device_box_b64 = b64u(pk_box)
+  st.root_id_b64 = b64u(chain.root_id)
+  st.keychain_entries_b64 = [b64u(must_core(link_core::person_entry_to_cbor_bytes(entry, true), "kc cbor"))]
+  st.keychain_head_seq = 0L
+  st.keychain_head_hash_b64 = b64u(chain.head_hash)
+  st.keychain_uploaded = true
+  d.kept.set("@0", st.to_json_str())
+  d.kept.set("n@0", "0")
+  w.people.push(PtPerson::{ uid, entries: [entry] })
+  w.sessions.set(dev_id, uid)
+  w.opens(d)
+  let r = d.run().first()
+  (d, r, evs, entry, chain)
+}
+
+fn im_test_open_key(
+  cid : String,
+  epoch : Int64,
+  dev_id : String,
+  sk_box : Bytes,
+  pk_box : Bytes,
+  boxes : Array[link_core::EpochBox],
+) -> Option[Bytes] {
+  let rid = "dev:" + dev_id
+  for b in boxes {
+    if b.recipient_id == rid {
+      match link_core::open_epoch_box(b, sk_box, pk_box) {
+        Ok(k) if k.length() == 32 => return Some(k)
+        _ => return None
+      }
+    }
+  }
+  let _ = cid
+  let _ = epoch
+  None
+}
+
+test "guest mode blocks all signed-in IM commands locally without network calls" {
+  let w = si_world()
+  let d = w.device("web", false)
+  let evs : Array[link_ui::Ev] = []
+  d.hears_of = fn(ev : link_ui::Ev) -> Unit { evs.push(ev) }
+  w.opens(d)
+  let r = d.run().first()
+  r.state.account_type = "guest"
+  w.asked.clear()
+  let blocked : Array[link_ui::Cmd] = [
+    link_ui::Cmd::LookupHandle("alice"),
+    link_ui::Cmd::SetHandle("guest_try"),
+    link_ui::Cmd::SendFriendRequest("00000000-0000-4000-8000-000000000002"),
+    link_ui::Cmd::AcceptFriendRequest("req-1", false),
+    link_ui::Cmd::DeclineFriendRequest("req-1"),
+    link_ui::Cmd::RemoveFriend("00000000-0000-4000-8000-000000000002"),
+    link_ui::Cmd::CreateFriendInvite,
+    link_ui::Cmd::AcceptFriendInvite("monoidlink://friend/inv1?token=tok"),
+    link_ui::Cmd::OpenDirectChat("00000000-0000-4000-8000-000000000002"),
+    link_ui::Cmd::CreateGroupChat("Team", ["00000000-0000-4000-8000-000000000002"]),
+    link_ui::Cmd::AddGroupMembers("c1", ["00000000-0000-4000-8000-000000000003"]),
+    link_ui::Cmd::RenameChannel("c1", "New Name"),
+    link_ui::Cmd::MarkChannelRead("c1", 5L),
+  ]
+  for cmd in blocked {
+    evs.clear()
+    d.run().asked(cmd)
+    debug_assert(w.asked.length() == 0, "guest command must not issue HTTP request")
+    let mut saw_signin = false
+    for ev in evs {
+      if ev is link_ui::Ev::StatusNotice(link_ui::Notice::SignInFirst) {
+        saw_signin = true
+      }
+    }
+    debug_assert(saw_signin, "guest command must emit SignInFirst")
+  }
+  // Guest pair chat creation remains unaffected.
+  d.run().asked(link_ui::Cmd::StartChatLinkOnly("hello pair", "req-pair", "card-pair"))
+  debug_assert(r.state.channels.length() == 1, "guest pair chat still created locally")
+}
+
+test "OpenDirectChat creates chained epoch-1 roster on first call and deduplicates on existing:true" {
+  let w = si_world()
+  let now = 1798000000000L
+  w.now = now
+  let alice_uid = "00000000-0000-4000-8000-000000000011"
+  let bob_uid = "00000000-0000-4000-8000-000000000012"
+  let alice_dev = "00000000-0000-4000-8000-000000001011"
+  let bob_dev = "00000000-0000-4000-8000-000000001012"
+  let (d, r, evs, _, _) = im_test_signed_device(w, alice_uid, alice_dev, 1, now)
+  let (bob_entry, _, _, _, _) = im_test_mk_member(bob_uid, bob_dev, 2, now)
+  w.people.push(PtPerson::{ uid: bob_uid, entries: [bob_entry] })
+
+  let mut existing_cid = ""
+  let mut post_count = 0
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked == "POST channels" {
+      post_count = post_count + 1
+      let body = w.bodies[w.bodies.length() - 1]
+      let j = must_json(body)
+      debug_assert(j.get_str("chat_type") == Some("direct"), "chat_type=direct")
+      debug_assert(j.get_bool("for_join_link") == Some(false), "for_join_link=false")
+      let adds = j.get_array("initial_member_adds").unwrap_or([])
+      debug_assert(adds.length() == 1, "direct chat requires 1 initial_member_add")
+      let ce = j.get("roster_entry").unwrap_or(json::Json::null())
+      debug_assert(adds[0].get_str("prev_hash") == ce.get_str("entry_hash"), "member.add chains from channel.create")
+      debug_assert(adds[0].get_i64("epoch_id") == Some(1L) && ce.get_i64("epoch_id") == Some(1L), "both share epoch 1")
+      let boxes = j.get_array("epoch_boxes").unwrap_or([])
+      debug_assert(boxes.length() == 4, "epoch boxes for both Alice and Bob active devices and backups")
+      if post_count == 1 {
+        existing_cid = j.get_str("channel_id").unwrap_or("")
+        return Some((201, "{\"channel_id\":\"" + existing_cid + "\",\"read_seq\":0,\"existing\":false}"))
+      }
+      return Some((200, "{\"channel_id\":\"" + existing_cid + "\",\"read_seq\":7,\"existing\":true}"))
+    }
+    None
+  }
+
+  evs.clear()
+  d.run().asked(link_ui::Cmd::OpenDirectChat(bob_uid))
+  w.settle()
+  debug_assert(existing_cid != "" && r.state.channels.length() == 1, "first direct chat created")
+  match r.state.find_channel(existing_cid) {
+    Some(ch) => debug_assert(ch.chat_type == "direct", "stored chat_type=direct")
+    None => panic("missing direct channel")
+  }
+
+  // Second call returns existing:true and must not create a duplicate channel.
+  evs.clear()
+  d.run().asked(link_ui::Cmd::OpenDirectChat(bob_uid))
+  w.settle()
+  debug_assert(r.state.channels.length() == 1, "no duplicate local direct channel")
+  let mut saw_sel = false
+  let mut saw_read = false
+  for ev in evs {
+    if ev is link_ui::Ev::SelectChannel(cid) && cid == existing_cid { saw_sel = true }
+    if ev is link_ui::Ev::ChannelReadUpdated(cid, 7L) && cid == existing_cid { saw_read = true }
+  }
+  debug_assert(saw_sel && saw_read, "dedup selects existing channel and syncs read_seq")
+}
+
+test "3-person group E2EE create, add 4th member epoch 2, kick blinds removed member in epoch 3, and claim accepts MemberAdd" {
+  let now = 1798000000000L
+  let cid = "22222222-3333-4444-8555-666666666666"
+  let uid_a = "00000000-0000-4000-8000-000000000021"
+  let uid_b = "00000000-0000-4000-8000-000000000022"
+  let uid_c = "00000000-0000-4000-8000-000000000023"
+  let uid_d = "00000000-0000-4000-8000-000000000024"
+  let dev_a = "00000000-0000-4000-8000-000000002021"
+  let dev_b = "00000000-0000-4000-8000-000000002022"
+  let dev_c = "00000000-0000-4000-8000-000000002023"
+  let dev_d = "00000000-0000-4000-8000-000000002024"
+  let (ea, ca, ska, sba, pba) = im_test_mk_member(uid_a, dev_a, 11, now)
+  let (_, cb, _, sbb, pbb) = im_test_mk_member(uid_b, dev_b, 12, now)
+  let (_, cc, _, sbc, pbc) = im_test_mk_member(uid_c, dev_c, 13, now)
+  let (_, cd, _, sbd, pbd) = im_test_mk_member(uid_d, dev_d, 14, now)
+  let _ = ea
+  let chains3 = [
+    link_core::VerifiedMemberChain::{ user_id: uid_a, chain: ca },
+    link_core::VerifiedMemberChain::{ user_id: uid_b, chain: cb },
+    link_core::VerifiedMemberChain::{ user_id: uid_c, chain: cc },
+  ]
+  let k1 = mk_seed(201)
+  let (create_e, create_h, adds, rs1, recips1) = must_str(
+    build_signed_im_channel_create(
+      cid, uid_a, dev_a, ca.root_id, 0L, ska, k1,
+      [(uid_b, cb.root_id), (uid_c, cc.root_id)], chains3, now,
+    ),
+    "create 3-person group",
+  )
+  debug_assert(adds.length() == 2 && rs1.members.length() == 3 && rs1.current_epoch == 1L, "3 members in epoch 1")
+
+  // Verify peer Bob can claim the group created by Alice via `MemberAdd`.
+  let entries_j : Array[json::Json] = [
+    must_str(roster_entry_json_obj(create_e, create_h), "create json"),
+    must_str(roster_entry_json_obj(adds[0].0, adds[0].1), "add b json"),
+    must_str(roster_entry_json_obj(adds[1].0, adds[1].1), "add c json"),
+  ]
+  let claimed = must_str(verify_new_chat_for_claim(cid, entries_j, chains3, cb, allow_member_add=true), "peer claim via MemberAdd")
+  debug_assert(claimed.roster.members.length() == 3, "claimed roster has 3 members")
+
+  let rands1 : Array[Bytes] = []
+  for i in 0..<recips1.length() { rands1.push(mk_box_rand(210 + i)) }
+  let boxes1 = must_core(link_core::seal_epoch_boxes_for_recipients(cid, 1L, recips1, k1, rands1, link_core::suite_id_v2), "seal ep1")
+  let kb1 = match im_test_open_key(cid, 1L, dev_b, sbb, pbb, boxes1) {
+    Some(k) => k
+    None => panic("Bob missing ep1 key")
+  }
+  let kc1 = match im_test_open_key(cid, 1L, dev_c, sbc, pbc, boxes1) {
+    Some(k) => k
+    None => panic("Carol missing ep1 key")
+  }
+  debug_assert(link_core::ct_bytes_eq(kb1, k1) && link_core::ct_bytes_eq(kc1, k1), "Bob and Carol decrypt epoch 1 key")
+
+  // Add Dave in epoch 2.
+  let chains4 = [chains3[0], chains3[1], chains3[2], link_core::VerifiedMemberChain::{ user_id: uid_d, chain: cd }]
+  let k2 = mk_seed(202)
+  let (_, _, rs2, recips2) = must_str(
+    build_signed_roster_change(
+      cid, rs1, chains4, RosterChangeKind::AddPerson(uid_d, cd.root_id),
+      dev_a, ca.root_id, 0L, ska, k2, 0L, zeros(32), now + 1000L,
+    ),
+    "add dave epoch 2",
+  )
+  debug_assert(rs2.members.length() == 4 && rs2.current_epoch == 2L, "4 members in epoch 2")
+  let rands2 : Array[Bytes] = []
+  for i in 0..<recips2.length() { rands2.push(mk_box_rand(220 + i)) }
+  let boxes2 = must_core(link_core::seal_epoch_boxes_for_recipients(cid, 2L, recips2, k2, rands2, link_core::suite_id_v2), "seal ep2")
+  let kd2 = match im_test_open_key(cid, 2L, dev_d, sbd, pbd, boxes2) {
+    Some(k) => k
+    None => panic("Dave missing ep2 key")
+  }
+  debug_assert(link_core::ct_bytes_eq(kd2, k2), "Dave reads epoch 2 key")
+
+  // Kick Carol in epoch 3 -> Carol is blinded and has no epoch 3 box.
+  let k3 = mk_seed(203)
+  let (_, _, rs3, recips3) = must_str(
+    build_signed_roster_change(
+      cid, rs2, chains4, RosterChangeKind::RemovePerson(uid_c, cc.root_id),
+      dev_a, ca.root_id, 0L, ska, k3, 0L, zeros(32), now + 2000L,
+    ),
+    "kick carol epoch 3",
+  )
+  debug_assert(rs3.members.length() == 3 && rs3.current_epoch == 3L, "3 members remain in epoch 3")
+  let rands3 : Array[Bytes] = []
+  for i in 0..<recips3.length() { rands3.push(mk_box_rand(240 + i)) }
+  let boxes3 = must_core(link_core::seal_epoch_boxes_for_recipients(cid, 3L, recips3, k3, rands3, link_core::suite_id_v2), "seal ep3")
+  debug_assert(im_test_open_key(cid, 3L, dev_a, sba, pba, boxes3) is Some(_), "Alice has epoch 3 key")
+  debug_assert(im_test_open_key(cid, 3L, dev_b, sbb, pbb, boxes3) is Some(_), "Bob has epoch 3 key")
+  debug_assert(im_test_open_key(cid, 3L, dev_d, sbd, pbd, boxes3) is Some(_), "Dave has epoch 3 key")
+  debug_assert(im_test_open_key(cid, 3L, dev_c, sbc, pbc, boxes3) is None, "Carol is blinded from epoch 3")
+  debug_assert(derive_chat_end(rs3, [], [], ca.root_id, now + 2000L) == link_ui::ChatEnd::GoesOn, "group continues after kick")
+}
+
+test "RenameChannel, MarkChannelRead monotonicity, WS inbox, and resync_required fallback" {
+  let w = si_world()
+  let now = 1798000000000L
+  w.now = now
+  let uid = "00000000-0000-4000-8000-000000000031"
+  let dev = "00000000-0000-4000-8000-000000003031"
+  let cid = "33333333-4444-4555-8666-777777777777"
+  let (d, r, evs, _, _) = im_test_signed_device(w, uid, dev, 31, now)
+  r.state.upsert_channel(StoredChannel::{
+    ..StoredChannel::bare(cid),
+    title: "Old",
+    for_join_link: false,
+    chat_type: "group",
+    made_by_me: true,
+    read_seq: 2L,
+  })
+  save_state(r)
+
+  let mut read_posts = 0
+  let mut inbox_mode = "delta"
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked == "PATCH channels/" + cid {
+      return Some((200, "{\"channel_id\":\"" + cid + "\",\"title\":\"New Group\"}"))
+    }
+    if asked == "POST channels/" + cid + "/read" {
+      read_posts = read_posts + 1
+      let body = w.bodies[w.bodies.length() - 1]
+      let rseq = must_json(body).get_i64("read_seq").unwrap_or(0L)
+      return Some((200, "{\"channel_id\":\"" + cid + "\",\"read_seq\":" + rseq.to_string() + "}"))
+    }
+    if asked.starts_with("GET me/inbox?") {
+      if inbox_mode == "delta" {
+        return Some((200, "{\"events\":[{\"seq\":10,\"kind\":\"channel.read\",\"channel_id\":\"" + cid + "\",\"actor_user_id\":\"" + uid + "\",\"payload\":{\"read_seq\":11},\"created_at_ms\":1},{\"seq\":12,\"kind\":\"channel.meta\",\"channel_id\":\"" + cid + "\",\"actor_user_id\":\"" + uid + "\",\"payload\":{\"title\":\"Renamed Via Inbox\"},\"created_at_ms\":2}],\"next_after_seq\":12,\"resync_required\":false}"))
+      }
+      return Some((200, "{\"events\":[],\"next_after_seq\":40,\"resync_required\":true}"))
+    }
+    None
+  }
+
+  // RenameChannel
+  evs.clear()
+  d.run().asked(link_ui::Cmd::RenameChannel(cid, "  New Group  "))
+  w.settle()
+  match r.state.find_channel(cid) {
+    Some(ch) => debug_assert(ch.title == "New Group", "title updated")
+    None => panic("missing group channel")
+  }
+  let mut saw_renamed = false
+  for ev in evs {
+    if ev is link_ui::Ev::ChannelRenamed(id, t) && id == cid && t == "New Group" { saw_renamed = true }
+  }
+  debug_assert(saw_renamed, "ChannelRenamed emitted")
+
+  // MarkChannelRead monotonicity
+  d.run().asked(link_ui::Cmd::MarkChannelRead(cid, 2L))
+  w.settle()
+  d.run().asked(link_ui::Cmd::MarkChannelRead(cid, 1L))
+  w.settle()
+  debug_assert(read_posts == 0, "equal or older read_seq must not POST")
+  d.run().asked(link_ui::Cmd::MarkChannelRead(cid, 5L))
+  w.settle()
+  d.run().asked(link_ui::Cmd::MarkChannelRead(cid, 5L))
+  w.settle()
+  let rseq_now = match r.state.find_channel(cid) {
+    Some(ch) => ch.read_seq
+    None => panic("missing group channel")
+  }
+  debug_assert(read_posts == 1 && rseq_now == 5L, "advanced once")
+
+  // Incremental inbox sync
+  evs.clear()
+  sync_inbox(r)
+  w.settle()
+  debug_assert(r.state.inbox_seq == 12L, "inbox_seq advanced to 12")
+  match r.state.find_channel(cid) {
+    Some(ch) => {
+      debug_assert(ch.read_seq == 11L, "inbox channel.read applied")
+      debug_assert(ch.title == "Renamed Via Inbox", "inbox channel.meta applied")
+    }
+    None => panic("missing group channel")
+  }
+
+  // WS inbox frame dedup + friend.removed
+  evs.clear()
+  handle_ws_inbox_frame(r, must_json("{\"type\":\"inbox\",\"seq\":12,\"kind\":\"friend.removed\",\"channel_id\":\"\",\"actor_user_id\":\"u-old\",\"payload\":{\"peer_user_id\":\"u-old\"}}"))
+  debug_assert(r.state.inbox_seq == 12L, "duplicate seq 12 ignored")
+  let mut saw_removed = false
+  handle_ws_inbox_frame(r, must_json("{\"type\":\"inbox\",\"seq\":13,\"kind\":\"friend.removed\",\"channel_id\":\"\",\"actor_user_id\":\"u-old\",\"payload\":{\"peer_user_id\":\"u-old\"}}"))
+  for ev in evs {
+    if ev is link_ui::Ev::FriendRemoved("u-old") { saw_removed = true }
+  }
+  debug_assert(saw_removed && r.state.inbox_seq == 13L, "WS inbox seq 13 applied")
+
+  // resync_required fallback
+  inbox_mode = "resync"
+  evs.clear()
+  sync_inbox(r)
+  w.settle()
+  let mut saw_resync = false
+  for ev in evs {
+    if ev is link_ui::Ev::InboxSynced(40L, true) { saw_resync = true }
+  }
+  debug_assert(saw_resync && r.state.inbox_seq == 40L, "resync_required advances cursor and emits true flag")
+}

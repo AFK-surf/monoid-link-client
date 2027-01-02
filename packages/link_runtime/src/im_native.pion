@@ -1,0 +1,671 @@
+// Native IM phase 1 core wiring matching `link_web_runtime/src/im.pion`:
+// - Guest gate when server-reported `account_type == "guest"`
+// - RemoveFriend, OpenDirectChat (with server dedup), CreateGroupChat, AddGroupMembers, RenameChannel, MarkChannelRead
+// - Persisted `im_state` (`inbox_seq`, `account_type`, per-channel `chat_type` and `read_seq`)
+// - Incremental inbox catch-up (`GET /api/v1/me/inbox?after_seq=&limit=200`) and WS `type == "inbox"` frames
+
+import "json"
+import "link_core"
+import "link_model"
+import "link_ui"
+
+let IM_STATE_NAME : String = "im_state"
+
+fn im_ascii_lower_native(s : String) -> String {
+  let b = s.to_bytes()
+  let mut changed = false
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      changed = true
+      break
+    }
+  }
+  if !changed { return s }
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    out[i] = (if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte()
+  }
+  out.to_string()
+}
+
+fn im_load_state_native(world : World, home_dir : String) -> json::Json {
+  if home_dir.length() == 0 {
+    return json::Json::obj([])
+  }
+  match load_json_state_checked(world, home_dir, IM_STATE_NAME) {
+    Ok(Some(j)) if j.as_obj() is Some(_) => j
+    _ => json::Json::obj([])
+  }
+}
+
+fn im_obj_with(j : json::Json, key : String, value : json::Json) -> json::Json {
+  let out : Array[(String, json::Json)] = []
+  if j is json::Json::Object(entries) {
+    for kv in entries.entries() {
+      if kv.0 != key {
+        out.push(kv)
+      }
+    }
+  }
+  out.push((key, value))
+  json::Json::obj(out)
+}
+
+fn im_nested_obj_with(j : json::Json, outer : String, key : String, value : json::Json) -> json::Json {
+  let sub = j.get(outer).unwrap_or(json::Json::obj([]))
+  im_obj_with(j, outer, im_obj_with(sub, key, value))
+}
+
+fn im_save_state_native(world : World, home_dir : String, j : json::Json) -> Unit {
+  if home_dir.length() == 0 { return () }
+  let _ = save_json_state(world, home_dir, IM_STATE_NAME, j)
+}
+
+fn im_account_type_native(world : World, home_dir : String) -> String {
+  if home_dir.length() > 0 {
+    match load_json_state_checked(world, home_dir, "auth") {
+      Ok(Some(a)) => {
+        let at = a.get_str("account_type").unwrap_or("")
+        if at != "" { return at }
+      }
+      _ => ()
+    }
+  }
+  im_load_state_native(world, home_dir).get_str("account_type").unwrap_or("")
+}
+
+fn im_save_account_type_native(world : World, home_dir : String, account_type : String) -> Unit {
+  if home_dir.length() == 0 || account_type == "" { return () }
+  let st = im_load_state_native(world, home_dir)
+  if st.get_str("account_type").unwrap_or("") == account_type { return () }
+  im_save_state_native(world, home_dir, im_obj_with(st, "account_type", json::Json::str(account_type)))
+}
+
+fn im_is_guest_native(world : World, home_dir : String) -> Bool {
+  im_account_type_native(world, home_dir) == "guest"
+}
+
+fn im_requires_monoid_native(cmd : link_ui::Cmd) -> Bool {
+  match cmd {
+    link_ui::Cmd::LookupHandle(_)
+    | link_ui::Cmd::SetHandle(_)
+    | link_ui::Cmd::SendFriendRequest(_)
+    | link_ui::Cmd::AcceptFriendRequest(_, _)
+    | link_ui::Cmd::DeclineFriendRequest(_)
+    | link_ui::Cmd::RemoveFriend(_)
+    | link_ui::Cmd::CreateFriendInvite
+    | link_ui::Cmd::AcceptFriendInvite(_)
+    | link_ui::Cmd::OpenDirectChat(_)
+    | link_ui::Cmd::CreateGroupChat(_, _)
+    | link_ui::Cmd::AddGroupMembers(_, _)
+    | link_ui::Cmd::RenameChannel(_, _)
+    | link_ui::Cmd::MarkChannelRead(_, _) => true
+    _ => false
+  }
+}
+
+fn im_emit_guest_blocked_native(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
+  match cmd {
+    link_ui::Cmd::LookupHandle(_) => {
+      emit(link_ui::Ev::HydrateLookupResult(link_ui::HandleLookupResult::{
+        ..link_ui::empty_lookup_result(),
+        error: "请先登录 AFK ID",
+      }))
+    }
+    link_ui::Cmd::SetHandle(_) => {
+      emit(link_ui::Ev::HandleSaveDone(Err(link_ui::HandleSaveError::SignedOut)))
+    }
+    _ => ()
+  }
+  emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFirst))
+}
+
+fn im_inbox_seq_native(world : World, home_dir : String) -> Int64 {
+  im_load_state_native(world, home_dir).get_i64("inbox_seq").unwrap_or(0L)
+}
+
+fn im_set_inbox_seq_native(world : World, home_dir : String, seq : Int64) -> Int64 {
+  let st = im_load_state_native(world, home_dir)
+  let prev = st.get_i64("inbox_seq").unwrap_or(0L)
+  if seq > prev {
+    im_save_state_native(world, home_dir, im_obj_with(st, "inbox_seq", json::Json::int(seq)))
+    seq
+  } else {
+    prev
+  }
+}
+
+fn im_read_seq_native(world : World, home_dir : String, cid : String) -> Int64 {
+  let st = im_load_state_native(world, home_dir)
+  st.get("read_seqs").unwrap_or(json::Json::null()).get_i64(cid).unwrap_or(0L)
+}
+
+fn im_set_read_seq_native(world : World, home_dir : String, cid : String, seq : Int64) -> Int64 {
+  if cid == "" { return 0L }
+  let st = im_load_state_native(world, home_dir)
+  let prev = st.get("read_seqs").unwrap_or(json::Json::null()).get_i64(cid).unwrap_or(0L)
+  if seq > prev {
+    im_save_state_native(world, home_dir, im_nested_obj_with(st, "read_seqs", cid, json::Json::int(seq)))
+    seq
+  } else {
+    prev
+  }
+}
+
+fn im_chat_type_native(world : World, home_dir : String, cid : String) -> String {
+  let st = im_load_state_native(world, home_dir)
+  let ct = st.get("chat_types").unwrap_or(json::Json::null()).get_str(cid).unwrap_or("")
+  if ct == "" { "pair" } else { ct }
+}
+
+fn im_set_chat_type_native(world : World, home_dir : String, cid : String, ct : String) -> Unit {
+  if cid == "" || ct == "" { return () }
+  let st = im_load_state_native(world, home_dir)
+  let prev = st.get("chat_types").unwrap_or(json::Json::null()).get_str(cid).unwrap_or("")
+  if prev == ct { return () }
+  im_save_state_native(world, home_dir, im_nested_obj_with(st, "chat_types", cid, json::Json::str(ct)))
+}
+
+fn im_check_group_title_native(raw : String) -> Option[String] {
+  let clean = raw.trim().to_string()
+  if clean.length() < 1 || clean.length() > 120 { return None }
+  for cp in link_core::text_cps(clean) {
+    if cp < 0x20 || cp == 0x7F { return None }
+  }
+  Some(clean)
+}
+
+fn im_unique_other_uids_native(my_uid : String, raw : ImmArray[String]) -> Array[String] {
+  let out : Array[String] = []
+  for u in raw {
+    let clean = u.trim().to_string()
+    if clean != "" && clean != my_uid && !str_in_array(out, clean) {
+      out.push(clean)
+    }
+  }
+  out
+}
+
+fn im_remove_friend_native(world : World, cfg : RelayConfig, peer_uid : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let clean = im_ascii_lower_native(peer_uid.trim().to_string())
+  if clean == "" { return () }
+  let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let path = "/api/v1/friends/" + clean
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, auth_uid, "DELETE", path, "")
+  let (st, resp_body) = execute_relay_request_pop(
+    world, cfg, link_ui::HttpRequestSpec::{ method: "DELETE", path, body_json: "" }, pop,
+  )
+  if !should_commit_http_status(st) {
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp_body))))
+    return ()
+  }
+  emit(link_ui::Ev::FriendRemoved(clean))
+}
+
+fn im_open_direct_chat_native(world : World, cfg : RelayConfig, peer_uid : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let clean = im_ascii_lower_native(peer_uid.trim().to_string())
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  if clean == "" || clean == my_uid {
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("无效的私聊对象")))
+    return ()
+  }
+  im_create_channel_native(world, cfg, "direct", "", [clean], emit)
+}
+
+fn im_create_group_chat_native(world : World, cfg : RelayConfig, title : String, member_uids : ImmArray[String], emit : (link_ui::Ev) -> Unit) -> Unit {
+  let clean_title = match im_check_group_title_native(title) {
+    Some(t) => t
+    None => {
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::NameInvalid))
+      return ()
+    }
+  }
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let extra = im_unique_other_uids_native(my_uid, member_uids)
+  if extra.length() < 1 || extra.length() >= 100 {
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("群成员人数需在 2 到 100 人之间")))
+    return ()
+  }
+  im_create_channel_native(world, cfg, "group", clean_title, extra, emit)
+}
+
+fn im_create_channel_native(
+  world : World,
+  cfg : RelayConfig,
+  chat_type : String,
+  title : String,
+  extra_uids : Array[String],
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+    Ok(Some(j)) => j
+    _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFirst)); return () }
+  }
+  let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+  let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
+    Ok(b) if b.length() == 32 => b
+    _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::DeviceUnknown)); return () }
+  }
+  let my_root = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
+    Ok(b) if b.length() == 32 => b
+    _ => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::DeviceUnknown)); return () }
+  }
+  let my_kc = match fetch_verified_keychain_native(world, cfg, my_uid, b64url_encode(my_root)) {
+    Ok(k) => k
+    Err(e) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+  }
+  let all_kcs : Array[(String, VerifiedKeychain)] = [(my_uid, my_kc)]
+  let member_ids_j : Array[json::Json] = [json::Json::str(my_uid)]
+  for u in extra_uids {
+    let pkc = match fetch_verified_keychain_native(world, cfg, u, "") {
+      Ok(k) => k
+      Err(e) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+    }
+    all_kcs.push((u, pkc))
+    member_ids_j.push(json::Json::str(u))
+  }
+  let cid = match new_uuid_v4(world) {
+    Ok(v) => v
+    Err(_) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::Why::Again))); return () }
+  }
+  let k_epoch = match random_bytes_or_err(world, 32) {
+    Ok(b) => b
+    Err(_) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::Why::Again))); return () }
+  }
+  let commit = match compute_epoch_key_commit_str(cid, 1L, k_epoch) {
+    Ok(c) => c
+    Err(e) => { wipe_bytes(sk_sign); wipe_bytes(k_epoch); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+  }
+  let now_ms = clock_now_ms(world)
+  let create_payload = RosterPayload::{
+    ..roster_payload_empty(),
+    channel_kind: "chat",
+    epoch_key_commit: Some(commit),
+    member_user_id: my_uid,
+    member_root_id: Some(my_root),
+  }
+  let (create_entry, create_head) = match build_signed_roster_entry_native(
+    dev_id, "device", my_root, my_kc.head_seq, sk_sign, cid, now_ms, 1L, "channel.create", create_payload, zeros(32), 0L,
+  ) {
+    Ok(t) => t
+    Err(e) => { wipe_bytes(sk_sign); wipe_bytes(k_epoch); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+  }
+  let adds_j : Array[json::Json] = []
+  let mut prev_hash = create_head
+  let mut seq = 1L
+  for i in 1..<all_kcs.length() {
+    let m_uid = all_kcs[i].0
+    let m_root = all_kcs[i].1.root_id
+    let add_payload = RosterPayload::{
+      ..roster_payload_empty(),
+      epoch_key_commit: Some(commit),
+      member_user_id: m_uid,
+      member_root_id: Some(m_root),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(zeros(32)),
+    }
+    match build_signed_roster_entry_native(
+      dev_id, "device", my_root, my_kc.head_seq, sk_sign, cid, now_ms, 1L, "member.add", add_payload, prev_hash, seq,
+    ) {
+      Ok((ae, ah)) => {
+        adds_j.push(ae)
+        prev_hash = ah
+        seq = seq + 1L
+      }
+      Err(e) => {
+        wipe_bytes(sk_sign)
+        wipe_bytes(k_epoch)
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
+        return ()
+      }
+    }
+  }
+  wipe_bytes(sk_sign)
+  let boxes = match seal_epoch_boxes_for_users_native(world, cid, 1L, k_epoch, all_kcs, "", [], [], link_core::suite_id_v2) {
+    Ok(b) => b
+    Err(e) => { wipe_bytes(k_epoch); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e.log_message()))); return () }
+  }
+  let body = json_stringify_or_empty(json::Json::obj([
+    ("channel_id", json::Json::str(cid)),
+    ("kind", json::Json::str("chat")),
+    ("mode", json::Json::str("persistent")),
+    ("title", json::Json::str(title)),
+    ("chat_type", json::Json::str(chat_type)),
+    ("member_user_ids", json::Json::arr(member_ids_j)),
+    ("for_join_link", json::Json::bool(false)),
+    ("from_start", json::Json::bool(false)),
+    ("roster_entry", create_entry),
+    ("initial_member_adds", json::Json::arr(adds_j)),
+    ("epoch_boxes", json::Json::arr(boxes)),
+  ]))
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", "/api/v1/channels", body)
+  let (st, resp_body) = execute_relay_request_pop(
+    world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: "/api/v1/channels", body_json: body }, pop,
+  )
+  if !should_commit_http_status(st) {
+    wipe_bytes(k_epoch)
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp_body))))
+    return ()
+  }
+  let j = json::parse(resp_body).unwrap_or(json::Json::null())
+  let resp_cid = j.get_str("channel_id").unwrap_or(cid)
+  let existing = j.get_bool("existing").unwrap_or(false)
+  let read_seq = j.get_i64("read_seq").unwrap_or(0L)
+  let ct = link_model::parse_chat_type(chat_type)
+  im_set_chat_type_native(world, cfg.home_dir, resp_cid, chat_type)
+  if read_seq > 0L {
+    let _ = im_set_read_seq_native(world, cfg.home_dir, resp_cid, read_seq)
+  }
+  if existing {
+    wipe_bytes(k_epoch)
+    emit(link_ui::Ev::ChannelChatType(resp_cid, ct))
+    if read_seq > 0L { emit(link_ui::Ev::ChannelReadUpdated(resp_cid, read_seq)) }
+    emit(link_ui::Ev::SelectChannel(resp_cid))
+    return ()
+  }
+  let _ = advance_channel_chain_tail_native(
+    world, cfg.home_dir, resp_cid, 1L, k_epoch, seq - 1L, prev_hash, 0L, zeros(32), 0L,
+  )
+  wipe_bytes(k_epoch)
+  let _ = save_channel_creator_root_native(world, cfg.home_dir, resp_cid, my_root)
+  if title != "" {
+    let _ = save_channel_name_native(world, cfg.home_dir, resp_cid, title)
+  }
+  let people : Array[link_ui::ChatPerson] = [
+    link_ui::ChatPerson::{ user_id: my_uid, name: "", here: true, me: true },
+  ]
+  for i in 1..<all_kcs.length() {
+    people.push(link_ui::ChatPerson::{ user_id: all_kcs[i].0, name: "", here: true, me: false })
+  }
+  emit(link_ui::Ev::HydrateChannel(link_ui::ChannelRecoverability::{
+    channel_id: resp_cid,
+    channel_name: title,
+    current_epoch: 1L,
+    recoverable_from_epoch: 1L,
+    recoverable: true,
+    status_note: "",
+    mode: link_ui::ChannelMode::Persistent,
+    expires_at_ms: 0L,
+    promote_state: link_ui::PromoteState::None,
+    peer_user_id: if chat_type == "direct" && extra_uids.length() > 0 { extra_uids[0] } else { "" },
+    peer_handle: "",
+    peer_display_name: "",
+    peer_is_friend: chat_type == "direct",
+    made_by_me: true,
+    people: people.to_imm(),
+    over: link_ui::ChatEnd::GoesOn,
+  }))
+  emit(link_ui::Ev::ChannelChatType(resp_cid, ct))
+  if title != "" { emit(link_ui::Ev::ChannelRenamed(resp_cid, title)) }
+  emit(link_ui::Ev::SelectChannel(resp_cid))
+}
+
+fn im_add_group_members_native(world : World, cfg : RelayConfig, cid : String, member_uids : ImmArray[String], emit : (link_ui::Ev) -> Unit) -> Unit {
+  if cid == "" { return () }
+  let ct = im_chat_type_native(world, cfg.home_dir, cid)
+  if ct != "group" {
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("仅群聊支持添加成员")))
+    return ()
+  }
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let to_add = im_unique_other_uids_native(my_uid, member_uids)
+  if to_add.length() == 0 { return () }
+  let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+    Ok(Some(j)) => j
+    _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::DeviceUnknown)); return () }
+  }
+  let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+  let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
+    Ok(b) if b.length() == 32 => b
+    _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::DeviceUnknown)); return () }
+  }
+  let my_root = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
+    Ok(b) if b.length() == 32 => b
+    _ => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::DeviceUnknown)); return () }
+  }
+  for target_uid in to_add {
+    let (info_j, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, cid) {
+      Ok(pair) => pair
+      Err(e) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(fetch_op_error_msg(e)))); return () }
+    }
+    let peer_kc = match fetch_verified_keychain_native(world, cfg, target_uid, "") {
+      Ok(k) => k
+      Err(e) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+    }
+    if is_here_native(roster, peer_kc.root_id) {
+      continue
+    }
+    let (anchor_seq, anchor_hash, sender_seq) = match resolve_channel_tail_anchor_typed_native(world, cfg, cid, info_j, past_bad_box=true) {
+      Ok(t) => t
+      Err(e) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(fetch_op_error_msg(e)))); return () }
+    }
+    let here = match collect_channel_member_keychains_native(roster) {
+      Ok(h) => h
+      Err(e) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+    }
+    let my_seq = match find_keychain_head_seq_native(here, my_uid) {
+      Ok(s) => s
+      Err(e) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+    }
+    let after_kcs : Array[(String, VerifiedKeychain)] = []
+    for p in here { after_kcs.push(p) }
+    after_kcs.push((target_uid, peer_kc))
+    let next_epoch = roster.current_epoch + 1L
+    let new_key = match random_bytes_or_err(world, 32) {
+      Ok(b) => b
+      Err(_) => { wipe_bytes(sk_sign); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::Why::Again))); return () }
+    }
+    let commit = match compute_epoch_key_commit_str(cid, next_epoch, new_key) {
+      Ok(c) => c
+      Err(e) => { wipe_bytes(sk_sign); wipe_bytes(new_key); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+    }
+    let payload = RosterPayload::{
+      ..roster_payload_empty(),
+      anchor_seq: Some(anchor_seq),
+      anchor_msg_hash: Some(anchor_hash),
+      epoch_key_commit: Some(commit),
+      member_user_id: target_uid,
+      member_root_id: Some(peer_kc.root_id),
+    }
+    let (entry, head) = match build_signed_roster_entry_native(
+      dev_id, "device", my_root, my_seq, sk_sign, cid, clock_now_ms(world), next_epoch, "member.add", payload, roster.head_hash, roster.roster_seq + 1L,
+    ) {
+      Ok(t) => t
+      Err(e) => { wipe_bytes(sk_sign); wipe_bytes(new_key); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return () }
+    }
+    let boxes = match seal_epoch_boxes_for_users_native(world, cid, next_epoch, new_key, after_kcs, "", [], [], link_core::suite_id_v2) {
+      Ok(b) => b
+      Err(e) => { wipe_bytes(sk_sign); wipe_bytes(new_key); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e.log_message()))); return () }
+    }
+    let path = "/api/v1/channels/" + cid + "/roster"
+    let body = json_stringify_or_empty(json::Json::obj([
+      ("expected_roster_seq", json::Json::int(roster.roster_seq)),
+      ("expected_epoch_id", json::Json::int(roster.current_epoch)),
+      ("entry", entry),
+      ("epoch_boxes", json::Json::arr(boxes)),
+    ]))
+    let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
+    let (st, resp) = execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path, body_json: body }, pop)
+    if !should_commit_http_status(st) {
+      wipe_bytes(sk_sign)
+      wipe_bytes(new_key)
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
+      return ()
+    }
+    let _ = advance_channel_chain_tail_native(
+      world, cfg.home_dir, cid, next_epoch, new_key, roster.roster_seq + 1L, head, anchor_seq, anchor_hash, sender_seq,
+    )
+    wipe_bytes(new_key)
+  }
+  wipe_bytes(sk_sign)
+}
+
+fn im_rename_channel_native(world : World, cfg : RelayConfig, cid : String, title : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let clean_title = match im_check_group_title_native(title) {
+    Some(t) => t
+    None => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::NameInvalid)); return () }
+  }
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let path = "/api/v1/channels/" + cid
+  let body = json_stringify_or_empty(json::Json::obj([("title", json::Json::str(clean_title))]))
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "PATCH", path, body)
+  let (st, resp) = execute_relay_request_pop(
+    world, cfg, link_ui::HttpRequestSpec::{ method: "PATCH", path, body_json: body }, pop,
+  )
+  if !should_commit_http_status(st) {
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
+    return ()
+  }
+  let j = json::parse(resp).unwrap_or(json::Json::null())
+  let applied = j.get_str("title").unwrap_or(clean_title)
+  let _ = save_channel_name_native(world, cfg.home_dir, cid, applied)
+  emit(link_ui::Ev::ChannelRenamed(cid, applied))
+}
+
+fn im_mark_channel_read_native(world : World, cfg : RelayConfig, cid : String, seq : Int64, emit : (link_ui::Ev) -> Unit) -> Unit {
+  if cid == "" || seq <= 0L { return () }
+  if seq <= im_read_seq_native(world, cfg.home_dir, cid) { return () }
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let path = "/api/v1/channels/" + cid + "/read"
+  let body = json_stringify_or_empty(json::Json::obj([("read_seq", json::Json::int(seq))]))
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
+  let (st, resp) = execute_relay_request_pop(
+    world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path, body_json: body }, pop,
+  )
+  if !should_commit_http_status(st) { return () }
+  let j = json::parse(resp).unwrap_or(json::Json::null())
+  let srv_seq = j.get_i64("read_seq").unwrap_or(seq)
+  let next_seq = im_set_read_seq_native(world, cfg.home_dir, cid, if srv_seq > seq { srv_seq } else { seq })
+  emit(link_ui::Ev::ChannelReadUpdated(cid, next_seq))
+}
+
+fn im_apply_channel_meta_native(world : World, cfg : RelayConfig, cid : String, item : json::Json, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let ct_raw = item.get_str("chat_type").unwrap_or("")
+  if ct_raw != "" {
+    im_set_chat_type_native(world, cfg.home_dir, cid, ct_raw)
+    if ct_raw != "pair" {
+      emit(link_ui::Ev::ChannelChatType(cid, link_model::parse_chat_type(ct_raw)))
+    }
+  }
+  let read_seq = item.get_i64("read_seq").unwrap_or(0L)
+  if read_seq > 0L {
+    let cur = im_set_read_seq_native(world, cfg.home_dir, cid, read_seq)
+    emit(link_ui::Ev::ChannelReadUpdated(cid, cur))
+  }
+}
+
+fn im_apply_inbox_event_native(
+  world : World,
+  cfg : RelayConfig,
+  ev_j : json::Json,
+  emit : (link_ui::Ev) -> Unit,
+  computer~ : Option[ComputerFeed] = None,
+) -> Bool {
+  let kind = ev_j.get_str("kind").unwrap_or("")
+  let cid = ev_j.get_str("channel_id").unwrap_or("")
+  let actor = ev_j.get_str("actor_user_id").unwrap_or("")
+  let payload = ev_j.get("payload").unwrap_or(json::Json::null())
+  match kind {
+    "channel.upsert" | "friend.request" | "friend.accepted" => {
+      let _ = hydrate_all_native_opts(world, cfg, false, emit, computer=computer, ws_refresh=true)
+      true
+    }
+    "channel.message_hint" => {
+      if cid != "" {
+        let _ = catch_up_channel_from_last_seq_native(world, cfg, cid, emit)
+      }
+      false
+    }
+    "channel.meta" => {
+      if cid != "" {
+        let title = payload.get_str("title").unwrap_or("")
+        if title != "" {
+          let _ = save_channel_name_native(world, cfg.home_dir, cid, title)
+          emit(link_ui::Ev::ChannelRenamed(cid, title))
+        }
+      }
+      let _ = hydrate_all_native_opts(world, cfg, false, emit, computer=computer, ws_refresh=true)
+      true
+    }
+    "channel.removed" => {
+      if cid != "" {
+        purge_deleted_channel_native(world, cfg.home_dir, cid)
+        emit(link_ui::Ev::ChatDeleted(cid))
+      }
+      false
+    }
+    "channel.read" => {
+      let rseq = payload.get_i64("read_seq").unwrap_or(0L)
+      if cid != "" && rseq > 0L {
+        let next = im_set_read_seq_native(world, cfg.home_dir, cid, rseq)
+        emit(link_ui::Ev::ChannelReadUpdated(cid, next))
+      }
+      false
+    }
+    "friend.removed" => {
+      let peer = payload.get_str("peer_user_id").unwrap_or(actor)
+      if peer != "" {
+        emit(link_ui::Ev::FriendRemoved(peer))
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn im_handle_ws_inbox_frame_native(
+  world : World,
+  cfg : RelayConfig,
+  ev_j : json::Json,
+  emit : (link_ui::Ev) -> Unit,
+  computer~ : Option[ComputerFeed] = None,
+) -> Bool {
+  if im_is_guest_native(world, cfg.home_dir) { return false }
+  let seq = ev_j.get_i64("seq").unwrap_or(0L)
+  let prev = im_inbox_seq_native(world, cfg.home_dir)
+  if seq > 0L && seq <= prev { return false }
+  let hydrated = im_apply_inbox_event_native(world, cfg, ev_j, emit, computer=computer)
+  let next_seq = im_set_inbox_seq_native(world, cfg.home_dir, seq)
+  emit(link_ui::Ev::InboxSynced(next_seq, false))
+  hydrated
+}
+
+fn im_sync_inbox_native(
+  world : World,
+  cfg : RelayConfig,
+  emit : (link_ui::Ev) -> Unit,
+  computer~ : Option[ComputerFeed] = None,
+) -> Bool {
+  if im_is_guest_native(world, cfg.home_dir) || cfg.session_token.length() == 0 {
+    return false
+  }
+  let after = im_inbox_seq_native(world, cfg.home_dir)
+  let path = "/api/v1/me/inbox?after_seq=" + after.to_string() + "&limit=200"
+  let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "GET", path, body_json: "" })
+  if !should_commit_http_status(st) { return false }
+  let j = json::parse(body).unwrap_or(json::Json::null())
+  let resync = j.get_bool("resync_required").unwrap_or(false)
+  let next_after = j.get_i64("next_after_seq").unwrap_or(after)
+  if resync {
+    let cur = im_set_inbox_seq_native(world, cfg.home_dir, next_after)
+    emit(link_ui::Ev::InboxSynced(cur, true))
+    return true
+  }
+  let mut max_seq = after
+  let mut needs_hydrate = false
+  for ev in j.get_array("events").unwrap_or([]) {
+    let s = ev.get_i64("seq").unwrap_or(0L)
+    if s > 0L && s <= after { continue }
+    if im_apply_inbox_event_native(world, cfg, ev, emit, computer=computer) {
+      needs_hydrate = true
+    }
+    if s > max_seq { max_seq = s }
+  }
+  if next_after > max_seq { max_seq = next_after }
+  let cur = im_set_inbox_seq_native(world, cfg.home_dir, max_seq)
+  emit(link_ui::Ev::InboxSynced(cur, false))
+  needs_hydrate
+}
