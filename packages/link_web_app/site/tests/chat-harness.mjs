@@ -88,6 +88,7 @@ export async function chat(t) {
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); return true; },
         copy: async text => { window.activeCopy = navigator.userActivation.isActive; copied.push(text); return true; },
       });
+      await import("/sheets.mjs");
     })()`);
   }
 
@@ -224,6 +225,7 @@ export async function copyChat(t) {
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); },
         ...clipboard(shellWords[lang].clipboard),
       });
+      await import("/sheets.mjs");
     })()`);
     if (ready) await resume(channel("first-chat"));
   }

@@ -9,15 +9,6 @@ const commaPrivacyErr = {
   ko: "Comma 개인정보 추가 안내를 불러오지 못했어요.",
 };
 
-const goSee = { zh: "去看看", "zh-TW": "去看看", en: "View", ja: "見る", ko: "보기" };
-const hasDraftIn = {
-  zh: (n) => `「${n}」还有未发草稿。`,
-  "zh-TW": (n) => `「${n}」還有未發草稿。`,
-  en: (n) => `Unsent draft in “${n}”. `,
-  ja: (n) => `「${n}」に未送信の下書きがあります。`,
-  ko: (n) => `‘${n}’에 보내지 않은 초안이 있어요. `,
-};
-
 export function createSheets(ctx) {
   const {
     state,
@@ -74,7 +65,6 @@ export function createSheets(ctx) {
     root,
     list,
     rows,
-    composer,
     encoder,
     phone,
     get,
@@ -87,6 +77,7 @@ export function createSheets(ctx) {
     closePanel,
     sheet,
     draftSpot,
+    draftWarn,
     unsent,
     showStart,
     install,
@@ -529,7 +520,6 @@ export function createSheets(ctx) {
     openAiSheet,
     handleCommaCallback,
     resumeComma,
-    draftWarn,
     incoming,
     pairPanel,
     showMeetingLoadError,
@@ -664,26 +654,6 @@ export function createSheets(ctx) {
     if (!query || !commaMod || state.mode !== "ready" || state.joining || state.clearing || dialog.open) return null;
     setCommaBack(null);
     return commaMod.handleCommaCallback(query, commaHooks());
-  }
-
-  function draftWarn(spot) {
-    const other = spot && spot !== true && (spot !== state.fresh || state.current !== state.fresh);
-    const p = element(
-      "p",
-      other ? tr5(hasDraftIn)(spot === state.fresh ? w.newChat : roomName(spot, w)) + w.signDraft : w.signDraft,
-    );
-    p.id = "sign-draft";
-    p.setAttribute("role", "alert");
-    if (other) {
-      const go = button(tr5(goSee), () => {
-        dismiss();
-        select(spot);
-        composer.focus({ preventScroll: true });
-      });
-      go.id = "sign-draft-go";
-      p.append(" ", go);
-    }
-    return p;
   }
 
   async function incoming(now, existingRing) {
