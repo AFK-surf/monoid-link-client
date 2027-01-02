@@ -2963,6 +2963,16 @@ export function mountMeeting({
       const res = await meetingRequest(roomId, "join", JSON.stringify(joinPayload));
       if (myGen !== sessionGen) return;
       if (!res?.ok) {
+        if (expectedCallId && Number(res?.status) === 409) {
+          markEndedCallId(expectedCallId);
+          if (roomMeetings.get(roomId)?.call_id === expectedCallId) {
+            roomMeetings.delete(roomId);
+            authoritativeMeetings.add(roomId);
+            onRoomMeetingChange(roomId, null);
+          }
+          failAndTeardownCall(w.callFailed);
+          return;
+        }
         failAndTeardownCall(w.callFailed, { onRetry: () => beginCall(roomId) });
         return;
       }

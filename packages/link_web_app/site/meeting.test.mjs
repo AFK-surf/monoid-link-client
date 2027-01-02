@@ -5576,3 +5576,53 @@ test("M-P2-3: rooms.mjs localizes meeting lifecycle events across all 5 language
     assert.equal(meetingEventText(endedBareMsg, w), expected.bare);
   }
 });
+
+test("beginCall clears stale expected_call_id on HTTP 409 without blind retry", async () => {
+  const h = createMeetingDomHarness();
+  const roomState = new Map();
+  const roomChanges = [];
+  const joinPayloads = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "room-409", name: "Standup", writable: true, madeByMe: false, hasComma: false, isHome: false }),
+      onRoomMeetingChange: (cid, info) => {
+        roomChanges.push([cid, info]);
+        if (info?.call_id) roomState.set(cid, info);
+        else roomState.delete(cid);
+      },
+      myName: () => "Bob",
+      meetingRequest: async (_cid, op, payloadJson) => {
+        if (op === "join") joinPayloads.push(JSON.parse(payloadJson));
+        return { ok: false, status: 409, body: "{\"error\":\"call_changed\"}" };
+      },
+    });
+    ui.setChannelMeeting("room-409", { call_id: "call-stale", started_at_ms: Date.now() - 30_000 });
+    assert.equal(roomState.get("room-409")?.call_id, "call-stale");
+
+    await ui.joinRoomCall("room-409");
+    assert.equal(joinPayloads[0].expected_call_id, "call-stale");
+    assert.equal(roomState.has("room-409"), false, "409 must clear stale roomMeetings entry");
+    assert.deepEqual(roomChanges.at(-1), ["room-409", null]);
+    assert.equal(ui.getState().inCall, false);
+
+    // Late/historical started event for the ended call_id must not resurrect it.
+    ui.receiveMeetingEvent("room-409", 1, "u-a", "Alice", false, Date.now(), buildMeetingLifecycleBody({ kind: "started", callId: "call-stale" }));
+    assert.equal(roomState.has("room-409"), false, "marked-ended stale call_id must not resurrect");
+
+    const notice = h.root.querySelector(".ml-float-notice");
+    assert.ok(notice);
+    assert.equal(notice.querySelector(".ml-float-notice-text").textContent, wordsFor("zh").callFailed);
+    assert.ok(notice.querySelector(".ml-float-notice-close"), "notice must remain dismissible");
+    assert.equal(notice.querySelector(".ml-float-notice-retry"), null, "409 stale call must not offer blind retry");
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
