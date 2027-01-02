@@ -1,0 +1,264 @@
+// Tests for encrypted voice messages and on-demand cloud speech-to-text in `link_web_runtime`.
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+fn voice_test_audio(n : Int, seed : Int) -> Bytes {
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = ((seed + i * 13) & 0xff).to_byte()
+  }
+  out
+}
+
+fn voice_test_store_msg(r : WebRuntime, cid : String, seq : Int64, vp : link_core::VoicePayload) -> Unit {
+  r.state.upsert_msg(StoredMsg::{
+    channel_id: cid,
+    seq,
+    epoch_id: 1L,
+    sender_kind: "human",
+    sender_id: r.state.device_id,
+    sender_name: "Lin",
+    from_me: true,
+    speaker_role: "my_human",
+    owner_known: true,
+    owner_name: "Lin",
+    agent_label: "",
+    body: link_core::encode_voice_message(vp),
+    sent_at_ms: 1798000000000L,
+    client_msg_id: "cm-" + seq.to_string(),
+    msg_hash_b64: "",
+    is_unread: false,
+    rest: [],
+  })
+}
+
+test "guest voice quota enforcement and hard local sign_in_required block on TranscribeVoice" {
+  let w = si_world()
+  let now = 1798000000000L
+  w.now = now
+  let d = w.device("web", false)
+  let evs : Array[link_ui::Ev] = []
+  d.hears_of = fn(ev : link_ui::Ev) -> Unit { evs.push(ev) }
+  w.opens(d)
+  let r = d.run().first()
+  r.state.account_type = "guest"
+  let cid = "00000000-0000-4000-8000-0000000000c1"
+  r.state.upsert_channel(StoredChannel::{
+    ..StoredChannel::bare(cid),
+    title: "Guest Room",
+    made_by_me: true,
+    current_epoch: 1L,
+  })
+  w.asked.clear()
+
+  // Guest over 60s -> blocked locally, 0 HTTP requests
+  let ok_audio = b64u(voice_test_audio(128, 7))
+  d.run().asked(link_ui::Cmd::SendVoice(cid, "audio/webm", ok_audio, 60001, [10, 50, 80]))
+  debug_assert(w.asked.length() == 0, "guest >60s must not send HTTP")
+  let mut saw_dur = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceFailed(c, _, _, "duration_too_long", _) && c == cid { saw_dur = true }
+  }
+  debug_assert(saw_dur, "expected duration_too_long")
+
+  // Guest over 300KB ciphertext -> blocked locally, 0 HTTP requests
+  evs.clear()
+  let big_audio = b64u(voice_test_audio(299961, 3))
+  d.run().asked(link_ui::Cmd::SendVoice(cid, "audio/webm", big_audio, 5000, [20]))
+  debug_assert(w.asked.length() == 0, "guest >300KB must not send HTTP")
+  let mut saw_big = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceFailed(c, _, _, "media_too_large", _) && c == cid { saw_big = true }
+  }
+  debug_assert(saw_big, "expected media_too_large")
+
+  // Guest TranscribeVoice -> blocked locally with sign_in_required, 0 HTTP requests
+  evs.clear()
+  d.run().asked(link_ui::Cmd::TranscribeVoice(cid, "1", "zh"))
+  debug_assert(w.asked.length() == 0, "guest TranscribeVoice must make 0 HTTP requests")
+  let mut saw_signin = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceTranscribeFailed(c, "1", "sign_in_required", _) && c == cid { saw_signin = true }
+  }
+  debug_assert(saw_signin, "expected sign_in_required")
+}
+
+test "voice upload, download decrypt roundtrip, expired 404/410, corrupt tamper, and STT cache + 429" {
+  let w = si_world()
+  let now = 1798000000000L
+  w.now = now
+  let alice_uid = "00000000-0000-4000-8000-000000000021"
+  let alice_dev = "00000000-0000-4000-8000-000000001021"
+  let (d, r, evs, _, _) = im_test_signed_device(w, alice_uid, alice_dev, 21, now)
+  let cid = "00000000-0000-4000-8000-0000000000c2"
+  r.state.upsert_channel(StoredChannel::{
+    ..StoredChannel::bare(cid),
+    title: "Voice Room",
+    made_by_me: true,
+    current_epoch: 1L,
+  })
+
+  // Prepare an encrypted media blob to simulate a received voice message
+  let pt = voice_test_audio(256, 42)
+  let key = voice_test_audio(32, 99)
+  let nonce = voice_test_audio(24, 55)
+  let (ct, sha) = match link_core::encrypt_media_blob(cid, "voice", pt, key, nonce) {
+    Ok(p) => p
+    Err(e) => panic(link_core::core_error_message(e))
+  }
+  let vp = link_core::VoicePayload::{
+    media_id: "med_ok_1",
+    key_b64: b64u(key),
+    sha256: sha,
+    mime_type: "audio/ogg",
+    bytes: ct.length(),
+    duration_ms: 8500,
+    waveform: [10, 40, 90, 30],
+    expires_at_ms: 0L,
+  }
+  voice_test_store_msg(r, cid, 1L, vp)
+
+  // Public ChatMessage emitted from message_told must not leak key_b64
+  let told = message_told(r.state.messages[0], [])
+  debug_assert(!told.body.contains("key_b64") && !told.body.contains(b64u(key)), "key_b64 redacted from ChatMessage")
+  debug_assert(told.voice() is Some(_), "ChatMessage::voice() extracts metadata")
+
+  // DownloadVoice: 200 valid ciphertext -> decrypt -> VoiceReady -> cached on second call
+  let mut dl_hits = 0
+  let mut stt_hits = 0
+  let mut dl_mode = "ok"
+  let mut stt_mode = "ok"
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked == "GET channels/" + cid + "/media/med_ok_1" {
+      dl_hits = dl_hits + 1
+      if dl_mode == "expired_404" {
+        return Some((404, "{\"code\":\"not_found\"}"))
+      }
+      if dl_mode == "expired_410" {
+        return Some((410, "{\"code\":\"gone\"}"))
+      }
+      if dl_mode == "tamper" {
+        let bad = Bytes::new(ct.length())
+        ct.blit_to(bad, 0, 0, ct.length())
+        bad[0] = (bad[0].to_int() ^ 1).to_byte()
+        return Some((200, bad.to_string()))
+      }
+      return Some((200, ct.to_string()))
+    }
+    if asked == "POST voice/transcribe" {
+      stt_hits = stt_hits + 1
+      if stt_mode == "429" {
+        return Some((429, "{\"code\":\"daily_stt_limit_exceeded\"}"))
+      }
+      return Some((200, "{\"text\":\"hello world\",\"language\":\"en\",\"duration_ms\":8500,\"remaining_daily_seconds\":540}"))
+    }
+    if asked == "POST channels/" + cid + "/media" {
+      return Some((201, "{\"media_id\":\"med_up_1\",\"kind\":\"voice\",\"bytes\":100,\"sha256\":\"" + sha + "\",\"duration_ms\":65000,\"expires_at_ms\":0}"))
+    }
+    None
+  }
+
+  // Expired 404 & 410
+  dl_mode = "expired_404"
+  evs.clear()
+  d.run().asked(link_ui::Cmd::DownloadVoice(cid, "1", "med_ok_1"))
+  w.settle()
+  let mut saw_exp = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceFailed(c, "1", "med_ok_1", "expired", _) && c == cid { saw_exp = true }
+  }
+  debug_assert(saw_exp, "404 maps to expired")
+
+  dl_mode = "expired_410"
+  evs.clear()
+  d.run().asked(link_ui::Cmd::DownloadVoice(cid, "1", "med_ok_1"))
+  w.settle()
+  saw_exp = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceFailed(c, "1", "med_ok_1", "expired", _) && c == cid { saw_exp = true }
+  }
+  debug_assert(saw_exp, "410 maps to expired")
+
+  // Tampered ciphertext -> corrupt
+  dl_mode = "tamper"
+  evs.clear()
+  d.run().asked(link_ui::Cmd::DownloadVoice(cid, "1", "med_ok_1"))
+  w.settle()
+  let mut saw_corrupt = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceFailed(c, "1", "med_ok_1", "corrupt", _) && c == cid { saw_corrupt = true }
+  }
+  debug_assert(saw_corrupt, "tampered ciphertext maps to corrupt")
+
+  // Good download -> VoiceReady & cache hit on second call
+  dl_mode = "ok"
+  dl_hits = 0
+  evs.clear()
+  d.run().asked(link_ui::Cmd::DownloadVoice(cid, "1", "med_ok_1"))
+  w.settle()
+  let mut saw_ready = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceReady(c, "1", "med_ok_1", "audio/ogg", got_b64) && c == cid && got_b64 == b64u(pt) {
+      saw_ready = true
+    }
+  }
+  debug_assert(saw_ready && dl_hits == 1, "download decrypts and emits VoiceReady")
+  evs.clear()
+  d.run().asked(link_ui::Cmd::DownloadVoice(cid, "1", "med_ok_1"))
+  w.settle()
+  debug_assert(dl_hits == 1, "second download hits cache")
+
+  // Signed-in TranscribeVoice 200 -> caches -> second call makes 0 HTTP requests
+  evs.clear()
+  d.run().asked(link_ui::Cmd::TranscribeVoice(cid, "1", "en"))
+  w.settle()
+  let mut saw_tr = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceTranscribed(c, "1", "hello world", "en", 540) && c == cid { saw_tr = true }
+  }
+  debug_assert(saw_tr && stt_hits == 1, "STT 200 emits VoiceTranscribed")
+
+  evs.clear()
+  d.run().asked(link_ui::Cmd::TranscribeVoice(cid, "1", "en"))
+  w.settle()
+  debug_assert(stt_hits == 1, "second STT hits local transcript cache")
+
+  // STT 429 error mapping on another message
+  let vp2 = link_core::VoicePayload::{ ..vp, media_id: "med_ok_1" }
+  voice_test_store_msg(r, cid, 2L, vp2)
+  stt_mode = "429"
+  evs.clear()
+  d.run().asked(link_ui::Cmd::TranscribeVoice(cid, "2", "en"))
+  w.settle()
+  let mut saw_429 = false
+  for ev in evs {
+    if ev is link_ui::Ev::VoiceTranscribeFailed(c, "2", "daily_stt_limit_exceeded", _) && c == cid { saw_429 = true }
+  }
+  debug_assert(saw_429, "429 maps to daily_stt_limit_exceeded")
+
+  // Signed-in 65s voice upload succeeds (allowed for signed-in <= 120s)
+  let signed_audio = b64u(voice_test_audio(256, 17))
+  w.asked.clear()
+  d.run().asked(link_ui::Cmd::SendVoice(cid, "audio/webm", signed_audio, 65000, [10, 80]))
+  w.settle()
+  let mut saw_upload = false
+  for a in w.asked {
+    if a.ends_with("POST channels/" + cid + "/media") { saw_upload = true }
+  }
+  debug_assert(saw_upload, "signed-in 65s upload allowed: " + w.asked.join(", "))
+  debug_assert(r.voice_audio_cache.get(voice_cache_key(cid, "med_up_1")) is Some(_), "uploaded voice cached locally")
+
+  // Delete channel wipes both audio & transcript caches for that channel
+  purge_deleted_channel(r, cid)
+  debug_assert(r.voice_audio_cache.length() == 0, "purge wipes audio cache")
+  debug_assert(r.voice_transcript_cache.length() == 0, "purge wipes transcript cache")
+
+  // ClearLocalChats wipes all remaining caches
+  r.voice_audio_cache.set(voice_cache_key("other", "m1"), ("audio/webm", pt))
+  r.voice_transcript_cache.set(voice_cache_key("other", "1"), ("cached", "en"))
+  forget_who_was_here(r)
+  debug_assert(r.voice_audio_cache.length() == 0, "clear wipes audio cache")
+  debug_assert(r.voice_transcript_cache.length() == 0, "clear wipes transcript cache")
+}

@@ -1,0 +1,428 @@
+// Native encrypted voice messages (all users) and on-demand cloud speech-to-text (signed-in only).
+// Mirrors `link_web_runtime/src/voice.pion` 1:1.
+
+import "fetch"
+import "json"
+import "link_core"
+import "link_model"
+import "link_ui"
+
+let VOICE_META_PREFIX : String = "voice_meta_"
+let NATIVE_VOICE_AUDIO_CACHE : Mutex[Map[String, (String, String)]] = Mutex::new(Map::new())
+let NATIVE_VOICE_TRANSCRIPT_CACHE : Mutex[Map[String, (String, String)]] = Mutex::new(Map::new())
+
+fn voice_audio_key_native(home_dir : String, cid : String, media_id : String) -> String {
+  home_dir + "\n" + cid + "\n" + media_id
+}
+
+fn voice_transcript_key_native(home_dir : String, cid : String, msg_id : String) -> String {
+  home_dir + "\n" + cid + "\n" + msg_id
+}
+
+fn clear_voice_cache_channel_native(home_dir : String, cid : String) -> Unit {
+  let prefix = home_dir + "\n" + cid + "\n"
+  NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    let drop : Array[String] = []
+    for k in m.keys() {
+      if k.starts_with(prefix) { drop.push(k) }
+    }
+    for k in drop { m.remove(k) }
+  })
+  NATIVE_VOICE_TRANSCRIPT_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    let drop : Array[String] = []
+    for k in m.keys() {
+      if k.starts_with(prefix) { drop.push(k) }
+    }
+    for k in drop { m.remove(k) }
+  })
+}
+
+fn clear_voice_cache_home_native(home_dir : String) -> Unit {
+  if home_dir.length() == 0 { return () }
+  let prefix = home_dir + "\n"
+  NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    let drop : Array[String] = []
+    for k in m.keys() {
+      if k.starts_with(prefix) { drop.push(k) }
+    }
+    for k in drop { m.remove(k) }
+  })
+  NATIVE_VOICE_TRANSCRIPT_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    let drop : Array[String] = []
+    for k in m.keys() {
+      if k.starts_with(prefix) { drop.push(k) }
+    }
+    for k in drop { m.remove(k) }
+  })
+}
+
+fn voice_is_guest_native(world : World, home_dir : String) -> Bool {
+  im_account_type_native(world, home_dir) != "monoid"
+}
+
+fn voice_http_err_native(st : Int, resp : String) -> String {
+  if st == 0 { return "network" }
+  if st == 404 || st == 410 { return "expired" }
+  if st == 403 { return "sign_in_required" }
+  if st == 429 { return "daily_stt_limit_exceeded" }
+  if st == 503 { return "stt_unavailable" }
+  let c = parse_error_code(resp)
+  if c != "" { c } else { "http_" + st.to_string() }
+}
+
+fn save_voice_meta_native(
+  world : World,
+  home_dir : String,
+  cid : String,
+  seq : Int64,
+  client_msg_id : String,
+  vp : link_core::VoicePayload,
+) -> Unit {
+  if home_dir.length() == 0 || cid.length() == 0 { return () }
+  let name = VOICE_META_PREFIX + cid
+  let cur = match load_json_state_checked(world, home_dir, name) {
+    Ok(Some(j)) => j
+    _ => json::Json::obj([])
+  }
+  let entry = json::Json::obj([
+    ("seq", json::Json::int(seq)),
+    ("client_msg_id", json::Json::str(client_msg_id)),
+    ("body", json::Json::str(link_core::encode_voice_message(vp))),
+  ])
+  let by_seq = cur.get("by_seq").unwrap_or(json::Json::obj([]))
+  let next = im_obj_with(cur, "by_seq", im_obj_with(by_seq, seq.to_string(), entry))
+  let _ = save_json_state(world, home_dir, name, next)
+}
+
+fn find_voice_meta_native(
+  world : World,
+  home_dir : String,
+  cid : String,
+  msg_id : String,
+  media_id : String,
+) -> Option[(String, link_core::VoicePayload)] {
+  if home_dir.length() == 0 || cid.length() == 0 { return None }
+  let cur = match load_json_state_checked(world, home_dir, VOICE_META_PREFIX + cid) {
+    Ok(Some(j)) => j
+    _ => return None
+  }
+  let by_seq = match cur.get("by_seq") {
+    Some(json::Json::Object(entries)) => entries
+    _ => return None
+  }
+  if msg_id != "" {
+    match by_seq.get(msg_id) {
+      Some(e) => {
+        if link_core::parse_voice_message(e.get_str("body").unwrap_or("")) is Some(vp) {
+          return Some((msg_id, vp))
+        }
+      }
+      None => ()
+    }
+  }
+  let mut by_media : Option[(String, link_core::VoicePayload)] = None
+  for kv in by_seq.entries() {
+    let e = kv.1
+    let cmid = e.get_str("client_msg_id").unwrap_or("")
+    let vp = match link_core::parse_voice_message(e.get_str("body").unwrap_or("")) {
+      Some(v) => v
+      None => continue
+    }
+    if msg_id != "" && cmid == msg_id {
+      return Some((msg_id, vp))
+    }
+    if media_id != "" && vp.media_id == media_id {
+      by_media = Some((kv.0, vp))
+    }
+  }
+  by_media
+}
+
+fn execute_binary_request_native(
+  world : World,
+  cfg : RelayConfig,
+  method : String,
+  path : String,
+  body : Bytes,
+  content_type : String,
+  extra_headers : Array[(String, String)],
+  pop : Option[PopHeaders],
+) -> (Int, Bytes, String) {
+  let full_url = build_full_url(cfg.base_url, path)
+  if full_url.length() == 0 {
+    return (0, Bytes::new(0), "invalid_url")
+  }
+  let (conn_ms, read_ms, total_ms) = http_timeouts_ms(world)
+  let req = fetch::request(method, full_url)
+  fetch::use_system_proxy(req)
+  req.connect_timeout_ms = conn_ms
+  req.read_timeout_ms = read_ms
+  req.timeout_ms = total_ms
+  if str_starts_with_ascii(full_url, "http://") {
+    fetch::allow_http(req)
+  }
+  fetch::no_redirects(req)
+  if method != "GET" && body.length() > 0 {
+    if content_type != "" {
+      let _ = fetch::set_header(req, "Content-Type", content_type)
+    }
+    fetch::set_body(req, body)
+  }
+  for h in extra_headers {
+    let _ = fetch::set_header(req, h.0, h.1)
+  }
+  if cfg.session_token.length() > 0 {
+    if fetch::set_bearer(req, cfg.session_token) is Err(_) {
+      return (0, Bytes::new(0), "invalid_token")
+    }
+  }
+  match pop {
+    Some(p) => {
+      let _ = fetch::set_header(req, "X-Monoid-Actor-Kind", p.actor_kind)
+      let _ = fetch::set_header(req, "X-Monoid-Actor-Id", p.actor_id)
+      let _ = fetch::set_header(req, "X-Monoid-Timestamp-Ms", p.timestamp_ms.to_string())
+      let _ = fetch::set_header(req, "X-Monoid-Nonce", p.nonce_b64)
+      let _ = fetch::set_header(req, "X-Monoid-Sig", p.sig_b64)
+    }
+    None => ()
+  }
+  match fetch::send(world, req) {
+    Ok(resp) => (resp.status, resp.body, resp.body.to_string())
+    Err(e) => (0, Bytes::new(0), if fetch::is_timeout(e) { "timeout" } else { "network" })
+  }
+}
+
+fn send_voice_native(
+  world : World,
+  cfg : RelayConfig,
+  cid : String,
+  mime_type : String,
+  audio_b64 : String,
+  duration_ms : Int,
+  waveform : ImmArray[Int],
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  let fail = fn(mid : String, code : String, detail : String) -> Unit {
+    emit(link_ui::Ev::VoiceFailed(cid, "", mid, code, detail))
+  }
+  if cid == "" {
+    return fail("", "invalid_channel", "missing channel_id")
+  }
+  let audio = match link_core::decode_voice_b64(audio_b64) {
+    Ok(b) => b
+    Err(e) => return fail("", "invalid_audio", e)
+  }
+  let is_guest = voice_is_guest_native(world, cfg.home_dir)
+  let norm_mime = match link_core::validate_voice_send(is_guest, mime_type, audio.length(), duration_ms) {
+    Ok(m) => m
+    Err(code) => return fail("", code, code)
+  }
+  let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let with = match ready_to_send_native(world, cfg, auth_uid, cid, emit) {
+    Ok(v) => v
+    Err(e) => return fail("", "send_failed", e)
+  }
+  let key = match random_bytes_or_err(world, 32) {
+    Ok(b) => b
+    Err(e) => { wipe_bytes(with.sk_sign); return fail("", "crypto", e) }
+  }
+  let nonce = match random_bytes_or_err(world, 24) {
+    Ok(b) => b
+    Err(e) => { wipe_bytes(with.sk_sign); return fail("", "crypto", e) }
+  }
+  let (ct, sha_hex) = match link_core::encrypt_media_blob(cid, link_core::media_kind_voice, audio, key, nonce) {
+    Ok(p) => p
+    Err(e) => { wipe_bytes(with.sk_sign); return fail("", "crypto", link_core::core_error_message(e)) }
+  }
+  let path = "/api/v1/channels/" + cid + "/media"
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, auth_uid, "POST", path, ct.to_string())
+  let headers : Array[(String, String)] = [
+    ("Accept", "application/json"),
+    ("X-Media-Kind", link_core::media_kind_voice),
+    ("X-Media-Sha256", sha_hex),
+    ("X-Media-Duration-Ms", duration_ms.to_string()),
+  ]
+  let (st, _, resp_text) = execute_binary_request_native(world, cfg, "POST", path, ct, "application/octet-stream", headers, pop)
+  if !should_commit_http_status(st) {
+    wipe_bytes(with.sk_sign)
+    return fail("", voice_http_err_native(st, resp_text), resp_text)
+  }
+  let j = json::parse(resp_text).unwrap_or(json::Json::null())
+  let media_id = j.get_str("media_id").unwrap_or("")
+  if !link_core::valid_media_id(media_id) {
+    wipe_bytes(with.sk_sign)
+    return fail("", "invalid_response", "missing media_id")
+  }
+  let expires_at_ms = j.get_i64("expires_at_ms").unwrap_or(0L)
+  let vp = link_core::VoicePayload::{
+    media_id,
+    key_b64: b64url_encode(key),
+    sha256: sha_hex,
+    mime_type: norm_mime,
+    bytes: ct.length(),
+    duration_ms,
+    waveform: link_core::normalize_waveform(waveform),
+    expires_at_ms,
+  }
+  let msg_id = match new_uuid_v4(world) {
+    Ok(u) => u
+    Err(e) => { wipe_bytes(with.sk_sign); return fail(media_id, "crypto", e) }
+  }
+  let body_json = link_core::encode_voice_message(vp)
+  let send_res = send_channel_envelope_with_id_native(
+    world, cfg, auth_uid, cid, msg_id, "text", body_json,
+    with.dev_id, with.root_id, with.sender_seq, with.sk_sign, with.key,
+    with.epoch, with.roster_seq, with.roster_head, with.tail_seq, with.tail_hash,
+  )
+  wipe_bytes(with.sk_sign)
+  match send_res {
+    Ok(sent) => {
+      let _ = advance_channel_chain_tail_native(
+        world, cfg.home_dir, cid, sent.epoch_id, sent.k_epoch, sent.roster_seq,
+        sent.roster_head, sent.seq, sent.msg_hash, with.sender_seq,
+      )
+      save_voice_meta_native(world, cfg.home_dir, cid, sent.seq, msg_id, vp)
+      NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+        m.set(voice_audio_key_native(cfg.home_dir, cid, media_id), (norm_mime, b64url_encode(audio)))
+      })
+      emit(link_ui::Ev::HydrateMessage(link_ui::ChatMessage::{
+        channel_id: cid,
+        seq: sent.seq,
+        epoch_id: sent.epoch_id,
+        sender_kind: link_ui::SenderKind::HumanDevice,
+        who: link_ui::Who::myself(),
+        ai: "",
+        note: link_ui::ChatNote::Said,
+        body: link_core::encode_voice_message_public(vp),
+        sent_at_ms: clock_now_ms(world),
+        row: 0L,
+        speaker_role: link_ui::SpeakerRole::MyHuman,
+      }))
+    }
+    Err(e) => fail(media_id, "send_failed", e)
+  }
+}
+
+fn fetch_voice_audio_native(
+  world : World,
+  cfg : RelayConfig,
+  cid : String,
+  msg_id : String,
+  media_id : String,
+) -> Result[(String, link_core::VoicePayload, String, Bytes), (String, String, String)] {
+  let (rid, vp) = match find_voice_meta_native(world, cfg.home_dir, cid, msg_id, media_id) {
+    Some(p) => p
+    None => return Err((media_id, "not_found", "voice message not found"))
+  }
+  let ckey = voice_audio_key_native(cfg.home_dir, cid, vp.media_id)
+  let cached = NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Option[(String, String)] {
+    m.get(ckey)
+  })
+  if cached is Some((mime, audio_b64)) {
+    if b64url_decode(audio_b64) is Ok(audio) {
+      return Ok((rid, vp, mime, audio))
+    }
+  }
+  let key = match b64url_decode(vp.key_b64) {
+    Ok(b) if b.length() == 32 => b
+    _ => return Err((vp.media_id, "corrupt", "missing media key"))
+  }
+  let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let path = "/api/v1/channels/" + cid + "/media/" + vp.media_id
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, auth_uid, "GET", path, "")
+  let (st, ct_bytes, resp_text) = execute_binary_request_native(world, cfg, "GET", path, Bytes::new(0), "", [], pop)
+  if !should_commit_http_status(st) {
+    let code = voice_http_err_native(st, resp_text)
+    return Err((vp.media_id, code, code))
+  }
+  let pt = match link_core::decrypt_media_blob(cid, link_core::media_kind_voice, ct_bytes, key, vp.sha256) {
+    Ok(b) => b
+    Err(e) => return Err((vp.media_id, "corrupt", link_core::core_error_message(e)))
+  }
+  NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    m.set(ckey, (vp.mime_type, b64url_encode(pt)))
+  })
+  Ok((rid, vp, vp.mime_type, pt))
+}
+
+fn download_voice_native(
+  world : World,
+  cfg : RelayConfig,
+  cid : String,
+  msg_id : String,
+  media_id : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  match fetch_voice_audio_native(world, cfg, cid, msg_id, media_id) {
+    Ok((rid, vp, mime, audio)) => emit(link_ui::Ev::VoiceReady(cid, rid, vp.media_id, mime, b64url_encode(audio)))
+    Err((mid, code, detail)) => emit(link_ui::Ev::VoiceFailed(cid, msg_id, mid, code, detail))
+  }
+}
+
+fn transcribe_voice_native(
+  world : World,
+  cfg : RelayConfig,
+  cid : String,
+  msg_id : String,
+  language : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  // Hard product rule: guests never call cloud STT (zero network request).
+  if voice_is_guest_native(world, cfg.home_dir) {
+    emit(link_ui::Ev::VoiceTranscribeFailed(cid, msg_id, "sign_in_required", "sign_in_required"))
+    return ()
+  }
+  let tkey = voice_transcript_key_native(cfg.home_dir, cid, msg_id)
+  let hit = NATIVE_VOICE_TRANSCRIPT_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Option[(String, String)] {
+    m.get(tkey)
+  })
+  if hit is Some((text, lang)) {
+    emit(link_ui::Ev::VoiceTranscribed(cid, msg_id, text, lang, -1))
+    return ()
+  }
+  let (rid, vp, mime, audio) = match fetch_voice_audio_native(world, cfg, cid, msg_id, "") {
+    Ok(v) => v
+    Err((_, code, detail)) => {
+      emit(link_ui::Ev::VoiceTranscribeFailed(cid, msg_id, code, detail))
+      return ()
+    }
+  }
+  let rkey = voice_transcript_key_native(cfg.home_dir, cid, rid)
+  let rhit = NATIVE_VOICE_TRANSCRIPT_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Option[(String, String)] {
+    m.get(rkey)
+  })
+  if rhit is Some((text, lang)) {
+    emit(link_ui::Ev::VoiceTranscribed(cid, rid, text, lang, -1))
+    return ()
+  }
+  if link_core::validate_voice_transcribe(audio.length(), vp.duration_ms) is Err(code) {
+    emit(link_ui::Ev::VoiceTranscribeFailed(cid, rid, code, code))
+    return ()
+  }
+  let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let path = "/api/v1/voice/transcribe"
+  let headers : Array[(String, String)] = [
+    ("Accept", "application/json"),
+    ("X-Voice-Duration-Ms", vp.duration_ms.to_string()),
+  ]
+  let clean_lang = language.trim().to_string()
+  if clean_lang != "" {
+    headers.push(("X-Voice-Language", clean_lang))
+  }
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, auth_uid, "POST", path, audio.to_string())
+  let (st, _, resp_text) = execute_binary_request_native(world, cfg, "POST", path, audio, mime, headers, pop)
+  if !should_commit_http_status(st) {
+    let code = voice_http_err_native(st, resp_text)
+    emit(link_ui::Ev::VoiceTranscribeFailed(cid, rid, code, code))
+    return ()
+  }
+  let j = json::parse(resp_text).unwrap_or(json::Json::null())
+  let text = j.get_str("text").unwrap_or("")
+  let lang = j.get_str("language").unwrap_or(clean_lang)
+  let rem = j.get_i64("remaining_daily_seconds").unwrap_or(-1L).to_int()
+  NATIVE_VOICE_TRANSCRIPT_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    m.set(tkey, (text, lang))
+    m.set(rkey, (text, lang))
+  })
+  emit(link_ui::Ev::VoiceTranscribed(cid, rid, text, lang, rem))
+}
