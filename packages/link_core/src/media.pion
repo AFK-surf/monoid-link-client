@@ -1,0 +1,269 @@
+///| End-to-end encrypted media blobs (XChaCha20-Poly1305 with SHA-256 pre-verification)
+///| and backward-compatible voice message envelopes over `MsgType::Text`.
+///| Pure, zero `World`, zero floating-point arithmetic.
+
+import "crypto"
+import "json"
+
+pub let tag_media_v1 : String = "monoid-link-media-v1:"
+pub let media_kind_voice : String = "voice"
+pub let media_nonce_len : Int = 24
+pub let media_tag_len : Int = 16
+pub let media_overhead_bytes : Int = 40
+
+pub let voice_guest_max_duration_ms : Int = 60000
+pub let voice_guest_max_bytes : Int = 300000
+pub let voice_signed_in_max_duration_ms : Int = 120000
+pub let voice_signed_in_max_bytes : Int = 768000
+pub let voice_transcribe_max_bytes : Int = 1048576
+pub let voice_max_waveform_bars : Int = 48
+
+#derive(Eq)
+pub struct VoicePayload {
+  pub media_id : String
+  pub key_b64 : String
+  pub sha256 : String
+  pub mime_type : String
+  pub bytes : Int
+  pub duration_ms : Int
+  pub waveform : ImmArray[Int]
+  pub expires_at_ms : Int64
+}
+
+pub fn media_aad(channel_id : String, kind : String) -> Bytes {
+  (tag_media_v1 + channel_id + ":" + kind).to_bytes()
+}
+
+pub fn valid_media_id(id : String) -> Bool {
+  let b = id.to_bytes()
+  if b.length() == 0 || b.length() > 128 { return false }
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+    if !ok { return false }
+  }
+  true
+}
+
+pub fn valid_sha256_hex(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != 64 { return false }
+  for i in 0..<64 {
+    let c = b[i].to_int()
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+pub fn normalize_voice_mime(raw : String) -> Option[String] {
+  let trimmed = raw.trim().to_string()
+  let semi = trimmed.index_of(";")
+  let base_raw = (if semi >= 0 { trimmed.slice(0, semi) } else { trimmed }).trim().to_string()
+  let b = base_raw.to_bytes()
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    out[i] = (if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte()
+  }
+  let m = out.to_string()
+  match m {
+    "audio/webm" | "audio/ogg" | "audio/mp4" | "audio/m4a" |
+    "audio/mpeg" | "audio/wav" | "audio/aac" | "audio/opus" => Some(m)
+    _ => None
+  }
+}
+
+pub fn normalize_waveform(raw : ImmArray[Int]) -> ImmArray[Int] {
+  let n = if raw.length() > voice_max_waveform_bars { voice_max_waveform_bars } else { raw.length() }
+  let out : Array[Int] = []
+  for i in 0..<n {
+    let v = raw[i]
+    out.push(if v < 0 { 0 } else if v > 100 { 100 } else { v })
+  }
+  out.to_imm()
+}
+
+///| Accepts both standard base64 (`+`, `/`, `=`) and base64url unpadded (`-`, `_`).
+pub fn decode_voice_b64(raw : String) -> Result[Bytes, String] {
+  let b = raw.trim().to_string().to_bytes()
+  let mut end = b.length()
+  while end > 0 && b[end - 1].to_int() == 61 {
+    end = end - 1
+  }
+  let norm = Bytes::new(end)
+  for i in 0..<end {
+    let c = b[i].to_int()
+    norm[i] = (if c == 43 { 45 } else if c == 47 { 95 } else { c }).to_byte()
+  }
+  b64url_decode(norm.to_string())
+}
+
+pub fn validate_voice_send(
+  is_guest : Bool,
+  mime_type : String,
+  audio_len : Int,
+  duration_ms : Int,
+) -> Result[String, String] {
+  let norm_mime = match normalize_voice_mime(mime_type) {
+    Some(m) => m
+    None => return Err("invalid_mime")
+  }
+  if duration_ms <= 0 { return Err("invalid_duration") }
+  if audio_len <= 0 { return Err("empty_audio") }
+  let max_ms = if is_guest { voice_guest_max_duration_ms } else { voice_signed_in_max_duration_ms }
+  let max_bytes = if is_guest { voice_guest_max_bytes } else { voice_signed_in_max_bytes }
+  if duration_ms > max_ms { return Err("duration_too_long") }
+  if audio_len + media_overhead_bytes > max_bytes { return Err("media_too_large") }
+  Ok(norm_mime)
+}
+
+pub fn validate_voice_transcribe(audio_len : Int, duration_ms : Int) -> Result[Unit, String] {
+  if audio_len <= 0 { return Err("empty_audio") }
+  if duration_ms <= 0 { return Err("invalid_duration") }
+  if duration_ms > voice_signed_in_max_duration_ms { return Err("duration_too_long") }
+  if audio_len > voice_transcribe_max_bytes { return Err("media_too_large") }
+  Ok(())
+}
+
+pub fn voice_fallback_text(duration_ms : Int) -> String {
+  let secs = if duration_ms <= 0 { 0 } else { (duration_ms + 999) / 1000 }
+  "[语音 " + secs.to_string() + "\"]"
+}
+
+///| Encrypt media plaintext with XChaCha20-Poly1305.
+///| Ciphertext layout: `nonce (24B) || aead_ciphertext`.
+///| AAD binds `monoid-link-media-v1:<channel_id>:<kind>`.
+///| Returns `(ciphertext, sha256_hex)`.
+pub fn encrypt_media_blob(
+  channel_id : String,
+  kind : String,
+  plaintext : Bytes,
+  key : Bytes,
+  nonce : Bytes,
+) -> Result[(Bytes, String), CoreError] {
+  if channel_id.length() == 0 || kind.length() == 0 {
+    return Err(CoreError::InvalidInput("media channel_id and kind required"))
+  }
+  if key.length() != 32 {
+    return Err(CoreError::InvalidLength("media key must be 32 bytes"))
+  }
+  if nonce.length() != media_nonce_len {
+    return Err(CoreError::InvalidLength("media nonce must be 24 bytes"))
+  }
+  let aad = media_aad(channel_id, kind)
+  let aead_ct = match crypto::xchacha20_poly1305_seal(key, nonce, aad, plaintext) {
+    Ok(c) => c
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  let ct = concat2(nonce, aead_ct)
+  let digest = hex_encode(crypto::sha256(ct))
+  Ok((ct, digest))
+}
+
+///| Verify SHA-256 of `ciphertext` FIRST, then decrypt with XChaCha20-Poly1305.
+pub fn decrypt_media_blob(
+  channel_id : String,
+  kind : String,
+  ciphertext : Bytes,
+  key : Bytes,
+  expected_sha256_hex : String,
+) -> Result[Bytes, CoreError] {
+  if channel_id.length() == 0 || kind.length() == 0 {
+    return Err(CoreError::InvalidInput("media channel_id and kind required"))
+  }
+  if key.length() != 32 {
+    return Err(CoreError::InvalidLength("media key must be 32 bytes"))
+  }
+  if ciphertext.length() < media_overhead_bytes {
+    return Err(CoreError::InvalidLength("media ciphertext too short"))
+  }
+  if !valid_sha256_hex(expected_sha256_hex) {
+    return Err(CoreError::InvalidEncoding("invalid media sha256"))
+  }
+  let actual_hex = hex_encode(crypto::sha256(ciphertext))
+  if !ct_bytes_eq(actual_hex.to_bytes(), expected_sha256_hex.to_bytes()) {
+    return Err(CoreError::ActionMismatch("media sha256 mismatch"))
+  }
+  let nonce = ciphertext.slice(0, media_nonce_len)
+  let aead_ct = ciphertext.slice(media_nonce_len, ciphertext.length())
+  let aad = media_aad(channel_id, kind)
+  match crypto::xchacha20_poly1305_open(key, nonce, aad, aead_ct) {
+    Ok(pt) => Ok(pt)
+    Err(_) => Err(CoreError::DecryptFailed)
+  }
+}
+
+pub fn has_voice_message(body_json : String) -> Bool {
+  body_json.contains("\"voice\"")
+}
+
+fn encode_voice_message_inner(v : VoicePayload, include_key : Bool) -> String {
+  let bars : Array[json::Json] = []
+  for b in normalize_waveform(v.waveform) {
+    bars.push(json::Json::int(b.to_int64()))
+  }
+  let fields : Array[(String, json::Json)] = [
+    ("media_id", json::Json::str(v.media_id)),
+  ]
+  if include_key {
+    fields.push(("key_b64", json::Json::str(v.key_b64)))
+  }
+  fields.push(("sha256", json::Json::str(v.sha256)))
+  fields.push(("mime_type", json::Json::str(v.mime_type)))
+  fields.push(("bytes", json::Json::int(v.bytes.to_int64())))
+  fields.push(("duration_ms", json::Json::int(v.duration_ms.to_int64())))
+  fields.push(("waveform", json::Json::arr(bars)))
+  fields.push(("expires_at_ms", json::Json::int(v.expires_at_ms)))
+  let root = json::Json::obj([
+    ("text", json::Json::str(voice_fallback_text(v.duration_ms))),
+    ("voice", json::Json::obj(fields)),
+  ])
+  match json::stringify(root) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+}
+
+///| Full E2EE envelope body (includes `key_b64` for recipients inside E2EE channel).
+pub fn encode_voice_message(v : VoicePayload) -> String {
+  encode_voice_message_inner(v, true)
+}
+
+///| Public view body (strips `key_b64` so decryption key never leaves runtime to UI/DOM).
+pub fn encode_voice_message_public(v : VoicePayload) -> String {
+  encode_voice_message_inner(v, false)
+}
+
+pub fn parse_voice_message(body_json : String) -> Option[VoicePayload] {
+  if !has_voice_message(body_json) { return None }
+  let root = match json::parse(body_json) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let v = root.get("voice")?
+  if v.as_obj() is None { return None }
+  let media_id = v.get_str("media_id").unwrap_or("")
+  if !valid_media_id(media_id) { return None }
+  let sha256 = v.get_str("sha256").unwrap_or("")
+  if !valid_sha256_hex(sha256) { return None }
+  let mime_type = normalize_voice_mime(v.get_str("mime_type").unwrap_or(""))?
+  let bytes_i64 = v.get_i64("bytes").unwrap_or(-1L)
+  let duration_i64 = v.get_i64("duration_ms").unwrap_or(0L)
+  if bytes_i64 < 0L || duration_i64 <= 0L { return None }
+  let raw_bars : Array[Int] = []
+  for item in v.get_array("waveform").unwrap_or([]) {
+    if item.as_i64() is Some(n) {
+      raw_bars.push(n.to_int())
+    }
+  }
+  Some(VoicePayload::{
+    media_id,
+    key_b64: v.get_str("key_b64").unwrap_or(""),
+    sha256,
+    mime_type,
+    bytes: bytes_i64.to_int(),
+    duration_ms: duration_i64.to_int(),
+    waveform: normalize_waveform(raw_bars.to_imm()),
+    expires_at_ms: v.get_i64("expires_at_ms").unwrap_or(0L),
+  })
+}

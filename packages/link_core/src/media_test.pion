@@ -1,0 +1,121 @@
+import "crypto"
+
+fn test_media_key(seed : Int) -> Bytes {
+  let out = Bytes::new(32)
+  for i in 0..<32 {
+    out[i] = ((seed + i * 7) & 0xff).to_byte()
+  }
+  out
+}
+
+fn test_media_nonce(seed : Int) -> Bytes {
+  let out = Bytes::new(24)
+  for i in 0..<24 {
+    out[i] = ((seed + i * 11) & 0xff).to_byte()
+  }
+  out
+}
+
+test "encrypt_media_blob and decrypt_media_blob roundtrip" {
+  let key = test_media_key(1)
+  let nonce = test_media_nonce(2)
+  let pt = "hello voice audio payload".to_bytes()
+  let (ct, sha) = match encrypt_media_blob("chan-1", "voice", pt, key, nonce) {
+    Ok(p) => p
+    Err(e) => panic(core_error_message(e))
+  }
+  debug_assert(ct.length() == 24 + pt.length() + 16, "nonce || aead_ct layout")
+  debug_assert(valid_sha256_hex(sha), "sha256 must be 64 lowercase hex")
+  let got = match decrypt_media_blob("chan-1", "voice", ct, key, sha) {
+    Ok(b) => b
+    Err(e) => panic(core_error_message(e))
+  }
+  debug_assert(bytes_eq(got, pt), "decrypted plaintext must match")
+}
+
+test "decrypt_media_blob rejects 1-bit ciphertext tamper before AEAD" {
+  let key = test_media_key(3)
+  let nonce = test_media_nonce(4)
+  let pt = "tamper check".to_bytes()
+  let (ct, sha) = match encrypt_media_blob("chan-1", "voice", pt, key, nonce) {
+    Ok(p) => p
+    Err(e) => panic(core_error_message(e))
+  }
+  let bad = Bytes::new(ct.length())
+  ct.blit_to(bad, 0, 0, ct.length())
+  bad[ct.length() - 1] = (bad[ct.length() - 1].to_int() ^ 1).to_byte()
+  match decrypt_media_blob("chan-1", "voice", bad, key, sha) {
+    Ok(_) => panic("tampered ciphertext must fail")
+    Err(CoreError::ActionMismatch(_)) => ()
+    Err(e) => panic("expected SHA-256 mismatch before AEAD, got: " + core_error_message(e))
+  }
+}
+
+test "decrypt_media_blob rejects cross-channel and cross-kind AAD" {
+  let key = test_media_key(5)
+  let nonce = test_media_nonce(6)
+  let pt = "aad binding".to_bytes()
+  let (ct, sha) = match encrypt_media_blob("chan-a", "voice", pt, key, nonce) {
+    Ok(p) => p
+    Err(e) => panic(core_error_message(e))
+  }
+  debug_assert(decrypt_media_blob("chan-b", "voice", ct, key, sha) is Err(CoreError::DecryptFailed), "cross-channel rejected")
+  debug_assert(decrypt_media_blob("chan-a", "image", ct, key, sha) is Err(CoreError::DecryptFailed), "cross-kind rejected")
+}
+
+test "voice message JSON roundtrip, public redaction, and legacy text compatibility" {
+  let key = test_media_key(9)
+  let sha = hex_encode(crypto::sha256("abc".to_bytes()))
+  let raw_bars : Array[Int] = []
+  for i in 0..<60 {
+    raw_bars.push(if i == 0 { -5 } else if i == 1 { 150 } else { i })
+  }
+  let payload = VoicePayload::{
+    media_id: "med_012345",
+    key_b64: b64url_encode(key),
+    sha256: sha,
+    mime_type: "audio/webm",
+    bytes: 1234,
+    duration_ms: 12000,
+    waveform: raw_bars.to_imm(),
+    expires_at_ms: 9999L,
+  }
+  let full = encode_voice_message(payload)
+  let decoded_text = decode_structured_message(full)
+  debug_assert(decoded_text.text == "[语音 12\"]", "fallback text for older clients")
+  let parsed = match parse_voice_message(full) {
+    Some(p) => p
+    None => panic("expected voice payload")
+  }
+  debug_assert(parsed.media_id == "med_012345", "media_id")
+  debug_assert(parsed.key_b64 == b64url_encode(key), "key_b64")
+  debug_assert(parsed.waveform.length() == 48, "waveform truncated to 48 bars")
+  debug_assert(parsed.waveform[0] == 0 && parsed.waveform[1] == 100, "waveform clamped to 0..100")
+
+  let pub_json = encode_voice_message_public(payload)
+  debug_assert(!pub_json.contains("key_b64"), "public voice json must not leak key_b64")
+  debug_assert(!pub_json.contains(b64url_encode(key)), "public voice json must not contain key value")
+  let pub_parsed = match parse_voice_message(pub_json) {
+    Some(p) => p
+    None => panic("public voice json remains parseable")
+  }
+  debug_assert(pub_parsed.key_b64 == "", "public parsed key_b64 empty")
+
+  let plain = encode_structured_message(StructuredMessage::{ kind: MessageKind::Message, text: "legacy hi", person_name: None, agent_label: None })
+  debug_assert(parse_voice_message(plain) is None, "plain text is not a voice message")
+  debug_assert(decode_structured_message(plain).text == "legacy hi", "legacy text intact")
+}
+
+test "voice send quotas and mime normalization" {
+  debug_assert(normalize_voice_mime("AUDIO/WEBM; codecs=opus") == Some("audio/webm"), "strip codecs param")
+  debug_assert(normalize_voice_mime("audio/flac") is None, "reject unsupported mime")
+  debug_assert(validate_voice_send(true, "audio/webm", 299960, 60000) is Ok("audio/webm"), "guest exact max")
+  debug_assert(validate_voice_send(true, "audio/webm", 299961, 60000) is Err("media_too_large"), "guest over 300KB ciphertext")
+  debug_assert(validate_voice_send(true, "audio/webm", 1000, 60001) is Err("duration_too_long"), "guest over 60s")
+  debug_assert(validate_voice_send(false, "audio/ogg", 767960, 120000) is Ok("audio/ogg"), "signed-in exact max")
+  debug_assert(validate_voice_send(false, "audio/ogg", 767961, 120000) is Err("media_too_large"), "signed-in over 768KB ciphertext")
+  debug_assert(validate_voice_send(false, "audio/ogg", 1000, 120001) is Err("duration_too_long"), "signed-in over 120s")
+  debug_assert(validate_voice_transcribe(1048576, 120000) is Ok(()), "stt exact max")
+  debug_assert(validate_voice_transcribe(1048577, 120000) is Err("media_too_large"), "stt over 1MB")
+  debug_assert(decode_voice_b64("a+b/cQ==") is Ok(_), "accept standard base64")
+}

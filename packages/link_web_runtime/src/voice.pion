@@ -1,0 +1,261 @@
+// Encrypted voice messages (all users) and on-demand cloud speech-to-text (signed-in only).
+// `handle_transcribe_voice` is listed in `link_web_app/pair-functions.txt` so guests never download STT code.
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+let voice_req_prefix : String = "voice:"
+
+fn is_voice_req_id(req_id : String) -> Bool {
+  req_id.starts_with(voice_req_prefix)
+}
+
+fn voice_media_id_of_req_id(req_id : String) -> String {
+  let rest = req_id.slice(voice_req_prefix.length(), req_id.length())
+  let sep = rest.index_of(":")
+  if sep > 0 { rest.slice(0, sep) } else { "" }
+}
+
+fn fail_voice_unsent(r : WebRuntime, cid : String, req_id : String, detail : String) -> Unit {
+  r.state.remove_unsent(cid, req_id)
+  save_state(r)
+  (r.emit)(link_ui::Ev::VoiceFailed(cid, req_id, voice_media_id_of_req_id(req_id), "send_failed", detail))
+  finish_send_drain_step(r, cid)
+}
+
+fn voice_cache_key(cid : String, id : String) -> String {
+  cid + "\n" + id
+}
+
+fn clear_voice_cache_for_channel(r : WebRuntime, cid : String) -> Unit {
+  let prefix = cid + "\n"
+  let audio_keys : Array[String] = []
+  for k in r.voice_audio_cache.keys() {
+    if k.starts_with(prefix) { audio_keys.push(k) }
+  }
+  for k in audio_keys { r.voice_audio_cache.remove(k) }
+  let tr_keys : Array[String] = []
+  for k in r.voice_transcript_cache.keys() {
+    if k.starts_with(prefix) { tr_keys.push(k) }
+  }
+  for k in tr_keys { r.voice_transcript_cache.remove(k) }
+}
+
+fn voice_http_err(st : Int, resp : String) -> String {
+  if st == 0 { return "network" }
+  if st == 404 || st == 410 { return "expired" }
+  if st == 403 { return "sign_in_required" }
+  if st == 429 { return "daily_stt_limit_exceeded" }
+  if st == 503 { return "stt_unavailable" }
+  let c = parse_error_code(resp)
+  if c != "" { c } else { "http_" + st.to_string() }
+}
+
+fn find_voice_msg(
+  r : WebRuntime,
+  cid : String,
+  msg_id : String,
+  media_id : String,
+) -> Option[(String, link_core::VoicePayload)] {
+  let mut by_media : Option[(String, link_core::VoicePayload)] = None
+  for m in r.state.messages {
+    if m.channel_id != cid || !link_core::has_voice_message(m.body) { continue }
+    let vp = match link_core::parse_voice_message(m.body) {
+      Some(v) => v
+      None => continue
+    }
+    let key_id = if msg_id != "" { msg_id } else { m.seq.to_string() }
+    if (msg_id != "" && (m.seq.to_string() == msg_id || m.client_msg_id == msg_id)) {
+      return Some((key_id, vp))
+    }
+    if media_id != "" && vp.media_id == media_id {
+      by_media = Some((m.seq.to_string(), vp))
+    }
+  }
+  by_media
+}
+
+fn handle_send_voice(
+  r : WebRuntime,
+  cid : String,
+  mime_type : String,
+  audio_b64 : String,
+  duration_ms : Int,
+  waveform : ImmArray[Int],
+) -> Unit {
+  let fail = fn(mid : String, code : String, detail : String) -> Unit {
+    (r.emit)(link_ui::Ev::VoiceFailed(cid, "", mid, code, detail))
+  }
+  if cid == "" || is_local_device_revoked(r.state) || r.state.find_channel(cid) is None {
+    return fail("", "invalid_channel", "channel unavailable")
+  }
+  let audio = match link_core::decode_voice_b64(audio_b64) {
+    Ok(b) => b
+    Err(e) => return fail("", "invalid_audio", e)
+  }
+  let is_guest = !is_signed_in_monoid(r.state)
+  let norm_mime = match link_core::validate_voice_send(is_guest, mime_type, audio.length(), duration_ms) {
+    Ok(m) => m
+    Err(code) => return fail("", code, code)
+  }
+  let key = match r.page.random(32) {
+    Ok(b) => b
+    Err(e) => return fail("", "crypto", e)
+  }
+  let nonce = match r.page.random(24) {
+    Ok(b) => b
+    Err(e) => return fail("", "crypto", e)
+  }
+  let (ct, sha_hex) = match link_core::encrypt_media_blob(cid, link_core::media_kind_voice, audio, key, nonce) {
+    Ok(p) => p
+    Err(e) => return fail("", "crypto", link_core::core_error_message(e))
+  }
+  let headers : Array[(String, String)] = [
+    ("X-Media-Kind", link_core::media_kind_voice),
+    ("X-Media-Sha256", sha_hex),
+    ("X-Media-Duration-Ms", duration_ms.to_string()),
+  ]
+  let bars = link_core::normalize_waveform(waveform)
+  let gen = r.state_gen
+  let path = "/api/v1/channels/" + cid + "/media"
+  api_request_bytes(r, "POST", path, ct, "application/octet-stream", headers, true, true, fn(st : Int, resp : String) -> Unit {
+    if gen != r.state_gen { return () }
+    if !parse_http_status_ok(st) {
+      return fail("", voice_http_err(st, resp), resp)
+    }
+    let j = json::parse(resp).unwrap_or(json::Json::null())
+    let media_id = j.get_str("media_id").unwrap_or("")
+    if !link_core::valid_media_id(media_id) {
+      return fail("", "invalid_response", "missing media_id")
+    }
+    let expires_at_ms = json_get_i64_any(j, "expires_at_ms")
+    let vp = link_core::VoicePayload::{
+      media_id,
+      key_b64: b64u(key),
+      sha256: sha_hex,
+      mime_type: norm_mime,
+      bytes: ct.length(),
+      duration_ms,
+      waveform: bars,
+      expires_at_ms,
+    }
+    let body_json = link_core::encode_voice_message(vp)
+    let uuid = match new_uuid_v4(r.page.randoms()) {
+      Ok(u) => u
+      Err(e) => return fail(media_id, "crypto", e)
+    }
+    // Cache plaintext immediately so the sender plays back with zero re-download.
+    r.voice_audio_cache.set(voice_cache_key(cid, media_id), (norm_mime, audio))
+    let req_id = voice_req_prefix + media_id + ":" + uuid
+    let waits_peer = !takes_words_now(r, cid)
+    let init_state = if waits_peer { "waits_for_peer" } else { "sending" }
+    let init_why = if waits_peer { "peer" } else { "" }
+    r.state.upsert_unsent(StoredUnsent::new(cid, req_id, body_json, uuid, r.page.now(), init_state, init_why))
+    save_state(r)
+    if !waits_peer {
+      goes_out(r, cid, req_id)
+    }
+  })
+}
+
+fn fetch_voice_audio(
+  r : WebRuntime,
+  cid : String,
+  msg_id : String,
+  media_id : String,
+  on_ok : (String, link_core::VoicePayload, String, Bytes) -> Unit,
+  on_err : (String, String, String) -> Unit,
+) -> Unit {
+  let (resolved_msg_id, vp) = match find_voice_msg(r, cid, msg_id, media_id) {
+    Some(pair) => pair
+    None => return on_err(media_id, "not_found", "voice message not found")
+  }
+  let ckey = voice_cache_key(cid, vp.media_id)
+  if r.voice_audio_cache.get(ckey) is Some((mime, bytes)) {
+    return on_ok(resolved_msg_id, vp, mime, bytes)
+  }
+  let key = match b64u_dec(vp.key_b64) {
+    Ok(b) if b.length() == 32 => b
+    _ => return on_err(vp.media_id, "corrupt", "missing media key")
+  }
+  let gen = r.state_gen
+  let path = "/api/v1/channels/" + cid + "/media/" + vp.media_id
+  api_request_bytes(r, "GET", path, Bytes::new(0), "", [], true, true, fn(st : Int, resp : String) -> Unit {
+    if gen != r.state_gen { return () }
+    if !parse_http_status_ok(st) {
+      let code = voice_http_err(st, resp)
+      return on_err(vp.media_id, code, code)
+    }
+    let ct = resp.to_bytes()
+    let pt = match link_core::decrypt_media_blob(cid, link_core::media_kind_voice, ct, key, vp.sha256) {
+      Ok(b) => b
+      Err(e) => return on_err(vp.media_id, "corrupt", link_core::core_error_message(e))
+    }
+    r.voice_audio_cache.set(ckey, (vp.mime_type, pt))
+    on_ok(resolved_msg_id, vp, vp.mime_type, pt)
+  })
+}
+
+fn handle_download_voice(r : WebRuntime, cid : String, msg_id : String, media_id : String) -> Unit {
+  fetch_voice_audio(
+    r, cid, msg_id, media_id,
+    fn(rid : String, vp : link_core::VoicePayload, mime : String, audio : Bytes) -> Unit {
+      (r.emit)(link_ui::Ev::VoiceReady(cid, rid, vp.media_id, mime, b64u(audio)))
+    },
+    fn(mid : String, code : String, detail : String) -> Unit {
+      (r.emit)(link_ui::Ev::VoiceFailed(cid, msg_id, mid, code, detail))
+    },
+  )
+}
+
+fn handle_transcribe_voice(r : WebRuntime, cid : String, msg_id : String, language : String) -> Unit {
+  // Hard product rule: guests never call cloud STT (zero network request).
+  if !is_signed_in_monoid(r.state) {
+    (r.emit)(link_ui::Ev::VoiceTranscribeFailed(cid, msg_id, "sign_in_required", "sign_in_required"))
+    return ()
+  }
+  let tkey = voice_cache_key(cid, msg_id)
+  if r.voice_transcript_cache.get(tkey) is Some((text, lang)) {
+    (r.emit)(link_ui::Ev::VoiceTranscribed(cid, msg_id, text, lang, -1))
+    return ()
+  }
+  fetch_voice_audio(
+    r, cid, msg_id, "",
+    fn(rid : String, vp : link_core::VoicePayload, mime : String, audio : Bytes) -> Unit {
+      let rkey = voice_cache_key(cid, rid)
+      if r.voice_transcript_cache.get(rkey) is Some((text, lang)) {
+        (r.emit)(link_ui::Ev::VoiceTranscribed(cid, rid, text, lang, -1))
+        return ()
+      }
+      if link_core::validate_voice_transcribe(audio.length(), vp.duration_ms) is Err(code) {
+        (r.emit)(link_ui::Ev::VoiceTranscribeFailed(cid, rid, code, code))
+        return ()
+      }
+      let headers : Array[(String, String)] = [("X-Voice-Duration-Ms", vp.duration_ms.to_string())]
+      let clean_lang = language.trim().to_string()
+      if clean_lang != "" {
+        headers.push(("X-Voice-Language", clean_lang))
+      }
+      let gen = r.state_gen
+      api_request_bytes(r, "POST", "/api/v1/voice/transcribe", audio, mime, headers, true, true, fn(st : Int, resp : String) -> Unit {
+        if gen != r.state_gen { return () }
+        if !parse_http_status_ok(st) {
+          let code = voice_http_err(st, resp)
+          (r.emit)(link_ui::Ev::VoiceTranscribeFailed(cid, rid, code, code))
+          return ()
+        }
+        let j = json::parse(resp).unwrap_or(json::Json::null())
+        let text = j.get_str("text").unwrap_or("")
+        let lang = j.get_str("language").unwrap_or(clean_lang)
+        let rem = json_get_i64_any(j, "remaining_daily_seconds").to_int()
+        r.voice_transcript_cache.set(tkey, (text, lang))
+        r.voice_transcript_cache.set(rkey, (text, lang))
+        (r.emit)(link_ui::Ev::VoiceTranscribed(cid, rid, text, lang, rem))
+      })
+    },
+    fn(_mid : String, code : String, detail : String) -> Unit {
+      (r.emit)(link_ui::Ev::VoiceTranscribeFailed(cid, msg_id, code, detail))
+    },
+  )
+}

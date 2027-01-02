@@ -165,6 +165,9 @@ struct WebRuntime {
   mut push_refused_token : String
   mut push_in_flight : Bool
   mut push_retry_due : Bool
+  /// In-memory plaintext audio & transcript caches (per `WebRuntime`, wiped on clear/delete/switch).
+  voice_audio_cache : Map[String, (String, Bytes)]
+  voice_transcript_cache : Map[String, (String, String)]
 }
 
 /// What the lines between the messages of a chat are made from, but for the messages: they need no other look while all of
@@ -318,6 +321,8 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.here_said = ""
   r.here_said_ms = 0L
   r.pending_im_cmds.clear()
+  r.voice_audio_cache.clear()
+  r.voice_transcript_cache.clear()
   r.im_friends_due = false
   r.im_inbox_due = false
   r.im_refresh_due = false
@@ -355,14 +360,27 @@ fn send_http_inner(
   skew_retried : Bool,
   on_done : (Int, String) -> Unit,
   by~ : Option[WebState] = None,
+  raw_body~ : Bytes = Bytes::new(0),
+  content_type~ : String = "",
+  extra_headers~ : Array[(String, String)] = [],
 ) -> Unit {
   let me = match by { Some(st) => st; None => r.state }
   let req_id = r.next_req_id
   r.next_req_id = next_id(req_id)
-  let body_bytes = if body_str.length() > 0 { body_str.to_bytes() } else { Bytes::new(0) }
+  let body_bytes = if raw_body.length() > 0 {
+    raw_body
+  } else if body_str.length() > 0 {
+    body_str.to_bytes()
+  } else {
+    Bytes::new(0)
+  }
   let headers : Array[(String, String)] = [("Accept", "application/json")]
   if method != "GET" && method != "HEAD" && body_bytes.length() > 0 {
-    headers.push(("Content-Type", "application/json"))
+    let ct = if content_type != "" { content_type } else { "application/json" }
+    headers.push(("Content-Type", ct))
+  }
+  for h in extra_headers {
+    headers.push(h)
   }
   if attach_auth && me.session_token != "" {
     headers.push(("Authorization", "Bearer " + me.session_token))
@@ -385,6 +403,9 @@ fn send_http_inner(
     method,
     path,
     body_str,
+    body_bytes: raw_body,
+    content_type,
+    extra_headers,
     sign_pop,
     attach_auth,
     is_refresh,
@@ -423,6 +444,23 @@ fn api_request(
   send_http_inner(r, method, path, body_str, sign_pop, attach_auth, false, false, false, false, on_done)
 }
 
+fn api_request_bytes(
+  r : WebRuntime,
+  method : String,
+  path : String,
+  body_bytes : Bytes,
+  content_type : String,
+  extra_headers : Array[(String, String)],
+  sign_pop : Bool,
+  attach_auth : Bool,
+  on_done : (Int, String) -> Unit,
+) -> Unit {
+  send_http_inner(
+    r, method, path, "", sign_pop, attach_auth, false, false, false, false, on_done,
+    raw_body=body_bytes, content_type=content_type, extra_headers=extra_headers,
+  )
+}
+
 fn replay_http_req(r : WebRuntime, req : HttpReq, refreshed_once : Bool, skew_retried : Bool) -> Unit {
   if !still_asked(r, req) {
     return ()
@@ -440,6 +478,9 @@ fn replay_http_req(r : WebRuntime, req : HttpReq, refreshed_once : Bool, skew_re
     skew_retried,
     req.on_done,
     by=req.by,
+    raw_body=req.body_bytes,
+    content_type=req.content_type,
+    extra_headers=req.extra_headers,
   )
 }
 
@@ -1539,6 +1580,10 @@ fn message_told(m : StoredMsg, people : ImmArray[link_ui::ChatPerson]) -> link_u
   } else {
     decoded.agent_label.unwrap_or("")
   }
+  let body_out = match link_core::parse_voice_message(m.body) {
+    Some(vp) => link_core::encode_voice_message_public(vp)
+    None => decoded.text
+  }
   link_ui::ChatMessage::{
     channel_id: m.channel_id,
     seq: m.seq,
@@ -1547,7 +1592,7 @@ fn message_told(m : StoredMsg, people : ImmArray[link_ui::ChatPerson]) -> link_u
     who,
     ai,
     note: link_ui::ChatNote::Said,
-    body: decoded.text,
+    body: body_out,
     sent_at_ms: m.sent_at_ms,
     row: 0L,
     speaker_role,
@@ -1574,7 +1619,7 @@ fn emit_unsent_messages(r : WebRuntime) -> Unit {
   let out : Array[link_ui::UnsentMessage] = []
   for one in r.page.selves {
     for u in one.state.unsent {
-      if is_meeting_req_id(u.req_id) { continue }
+      if is_meeting_req_id(u.req_id) || is_voice_req_id(u.req_id) { continue }
       out.push(link_ui::UnsentMessage::{
         channel_id: u.channel_id,
         req_id: u.req_id,
@@ -5592,6 +5637,10 @@ fn post_sealed_unsent(
         finish_send_drain_step(r, cid)
       }
       SendHttpFailAction::NotSentPeerGone => {
+        if is_voice_req_id(req_id) {
+          fail_voice_unsent(r, cid, req_id, "peer_gone")
+          return ()
+        }
         match r.state.find_unsent(cid, req_id) {
           Some(u) => {
             u.may_be_there = false
@@ -5672,6 +5721,10 @@ fn post_sealed_unsent(
             }
           })
         } else {
+          if is_voice_req_id(req_id) {
+            fail_voice_unsent(r, cid, req_id, "again")
+            return ()
+          }
           match r.state.find_unsent(cid, req_id) {
             Some(u) => {
               u.may_be_there = false
@@ -5775,6 +5828,10 @@ fn post_sealed_unsent(
             })
           })
         } else {
+          if is_voice_req_id(req_id) {
+            fail_voice_unsent(r, cid, req_id, "again")
+            return ()
+          }
           match r.state.find_unsent(cid, req_id) {
             Some(u) => {
               u.may_be_there = false
@@ -5889,6 +5946,10 @@ fn seal_and_post_unsent(
   already_synced : Bool,
 ) -> Unit {
   let mark_hard_fail = fn(why : link_ui::Why, notice : link_ui::Notice) -> Unit {
+    if is_voice_req_id(req_id) {
+      fail_voice_unsent(r, cid, req_id, why_code_str(why))
+      return ()
+    }
     match r.state.find_unsent(cid, req_id) {
       Some(u) => {
         u.may_be_there = false
@@ -6077,7 +6138,7 @@ fn seal_and_post_unsent(
   } else {
     zeros(32)
   }
-  let body_json = if is_meeting_req_id(req_id) { text } else { link_core::encode_structured_message(my_words(r, text)) }
+  let body_json = if is_meeting_req_id(req_id) || is_voice_req_id(req_id) { text } else { link_core::encode_structured_message(my_words(r, text)) }
   let next_sender_seq = ch.sender_seq + 1L
   let inner = link_core::EnvelopeInner::{
     proto_v: link_core::proto_version,
@@ -6811,6 +6872,17 @@ fn handle_cmd(page : WebPage, cmd : link_ui::Cmd) -> Unit {
     link_ui::Cmd::SendMeetingEvent(cid, cmid, body_json) => do_send_meeting_event(r, cid, cmid, body_json)
     link_ui::Cmd::MeetingRequest(req_id, cid, op, payload_json) => do_meeting_request(r, req_id, cid, op, payload_json)
     link_ui::Cmd::OpenMeetingInBrowser(cid) => do_open_meeting_in_browser(r, cid)
+    link_ui::Cmd::SendVoice(cid, mime, audio_b64, duration_ms, waveform) => handle_send_voice(r, cid, mime, audio_b64, duration_ms, waveform)
+    link_ui::Cmd::DownloadVoice(cid, msg_id, media_id) => handle_download_voice(r, cid, msg_id, media_id)
+    link_ui::Cmd::TranscribeVoice(cid, msg_id, language) => {
+      if !is_signed_in_monoid(r.state) {
+        emit(link_ui::Ev::VoiceTranscribeFailed(cid, msg_id, "sign_in_required", "sign_in_required"))
+      } else if is_whole(r.page) {
+        handle_transcribe_voice(r, cid, msg_id, language)
+      } else {
+        r.pending_im_cmds.push(cmd)
+      }
+    }
     _ => ()
   }
 }
@@ -7065,6 +7137,8 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     im_friends_due: false,
     im_inbox_due: false,
     im_refresh_due: false,
+    voice_audio_cache: Map::new(),
+    voice_transcript_cache: Map::new(),
   }
   r
 }

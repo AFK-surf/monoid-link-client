@@ -1,0 +1,100 @@
+// Native tests for encrypted voice messages and STT gates (`voice_native.pion`).
+
+import "fs"
+import "json"
+import "link_core"
+import "link_model"
+import "link_ui"
+import "net"
+
+fn voice_native_test_dir(w : World, label : String) -> String {
+  let d = "/tmp/monoid_voice_test_" + label + "_" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir_all(w, d)
+  d
+}
+
+test "native guest blocks TranscribeVoice locally and maps voice HTTP errors" (w : World) {
+  let home = voice_native_test_dir(w, "guest")
+  im_save_account_type_native(w, home, "guest")
+  debug_assert(voice_is_guest_native(w, home), "guest account is guest")
+  let cfg = RelayConfig::{
+    base_url: "http://127.0.0.1:9",
+    session_token: "tok",
+    home_dir: home,
+    root_home_dir: home,
+  }
+  let evs : Array[link_ui::Ev] = []
+  transcribe_voice_native(w, cfg, "c1", "1", "zh", fn(ev : link_ui::Ev) -> Unit { evs.push(ev) })
+  debug_assert(evs.length() == 1, "exactly one error event")
+  match evs[0] {
+    link_ui::Ev::VoiceTranscribeFailed("c1", "1", "sign_in_required", _) => ()
+    _ => panic("expected sign_in_required for guest")
+  }
+  // Fail-closed when account_type is absent
+  let home2 = voice_native_test_dir(w, "unknown")
+  debug_assert(voice_is_guest_native(w, home2), "unknown account_type fails closed as guest")
+  // HTTP error mappings
+  debug_assert(voice_http_err_native(0, "") == "network", "0 -> network")
+  debug_assert(voice_http_err_native(404, "") == "expired", "404 -> expired")
+  debug_assert(voice_http_err_native(410, "") == "expired", "410 -> expired")
+  debug_assert(voice_http_err_native(403, "") == "sign_in_required", "403 -> sign_in_required")
+  debug_assert(voice_http_err_native(429, "") == "daily_stt_limit_exceeded", "429 -> daily_stt_limit_exceeded")
+  debug_assert(voice_http_err_native(503, "") == "stt_unavailable", "503 -> stt_unavailable")
+  let _ = fs::remove_all(w, home)
+  let _ = fs::remove_all(w, home2)
+}
+
+test "native voice metadata persistence, cache isolation, and channel/home wipe" (w : World) {
+  let home = voice_native_test_dir(w, "meta")
+  let cid = "chan-voice-1"
+  let key = Bytes::new(32)
+  let nonce = Bytes::new(24)
+  let pt = "native voice bytes".to_bytes()
+  let (ct, sha) = match link_core::encrypt_media_blob(cid, "voice", pt, key, nonce) {
+    Ok(p) => p
+    Err(e) => panic(link_core::core_error_message(e))
+  }
+  let vp = link_core::VoicePayload::{
+    media_id: "med_nat_1",
+    key_b64: b64url_encode(key),
+    sha256: sha,
+    mime_type: "audio/webm",
+    bytes: ct.length(),
+    duration_ms: 4200,
+    waveform: [12, 66, 99],
+    expires_at_ms: 0L,
+  }
+  save_voice_meta_native(w, home, cid, 7L, "cm-7", vp)
+  match find_voice_meta_native(w, home, cid, "7", "") {
+    Some(("7", found)) => debug_assert(found.media_id == "med_nat_1" && found.key_b64 == b64url_encode(key), "by seq")
+    _ => panic("missing meta by seq")
+  }
+  match find_voice_meta_native(w, home, cid, "cm-7", "") {
+    Some(("cm-7", found)) => debug_assert(found.media_id == "med_nat_1", "by client_msg_id")
+    _ => panic("missing meta by client_msg_id")
+  }
+  NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    m.set(voice_audio_key_native(home, cid, "med_nat_1"), ("audio/webm", b64url_encode(pt)))
+  })
+  NATIVE_VOICE_TRANSCRIPT_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    m.set(voice_transcript_key_native(home, cid, "7"), ("你好", "zh"))
+  })
+  clear_voice_cache_channel_native(home, cid)
+  let audio_empty = NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Bool {
+    m.get(voice_audio_key_native(home, cid, "med_nat_1")) is None
+  })
+  let tr_empty = NATIVE_VOICE_TRANSCRIPT_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Bool {
+    m.get(voice_transcript_key_native(home, cid, "7")) is None
+  })
+  debug_assert(audio_empty && tr_empty, "channel cache cleared")
+
+  NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Unit {
+    m.set(voice_audio_key_native(home, "other", "m2"), ("audio/webm", b64url_encode(pt)))
+  })
+  clear_voice_cache_home_native(home)
+  let home_empty = NATIVE_VOICE_AUDIO_CACHE.with_lock(fn(m : Map[String, (String, String)]) -> Bool {
+    m.get(voice_audio_key_native(home, "other", "m2")) is None
+  })
+  debug_assert(home_empty, "home cache cleared")
+  let _ = fs::remove_all(w, home)
+}
