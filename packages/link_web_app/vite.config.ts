@@ -3,8 +3,9 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   oxc: {
     jsx: {
-      runtime: "automatic",
-      importSource: "preact",
+      runtime: "classic",
+      pragma: "h",
+      pragmaFrag: "Fragment",
       development: false,
     },
   },

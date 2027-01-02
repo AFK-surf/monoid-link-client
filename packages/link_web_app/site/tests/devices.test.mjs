@@ -326,6 +326,7 @@ test("a missing device file preserves unsaved input and the Back button", { time
       window.addEventListener("popstate", () => { pops++; })`);
     if (draft) { await tap("#ime"); await type(draft); }
     await tap("#more", null, null, touch);
+    await waitFor(read, "#chat-dialog[open] #menu-me");
     await tap("#menu-me", null, null, touch);
     if (name) { await tap("#dialog-body input", null, null, touch); await type(name); }
     await read('pick("#open-devices").scrollIntoView({ block:"center" })');
@@ -442,6 +443,7 @@ test("the removal notice and the original start controls fit a narrow phone with
       box("#interruption").height >= box("#removed-here h1").height;
   })()`));
   await click("#more");
+  await waitFor(read, "#chat-dialog[open] #menu-pair");
   await run('pick("#menu-pair").scrollIntoView({ block: "center" })');
   await click("#menu-pair");
   assert.deepEqual(await read('calls.filter(c => c.t === "StartAnew")'), [{ t: "StartAnew", a: [] }]);

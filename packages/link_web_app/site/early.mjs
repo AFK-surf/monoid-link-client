@@ -240,8 +240,10 @@ function revealSite() {
 }
 
 async function returningVisit() {
-  const emptyCheck = listing?.then(ok => {
+  const emptyCheck = listing?.then(async ok => {
     if (!ok || attempt < 0 || location.hash || !returning) return;
+    await editorReady();
+    if (attempt < 0 || location.hash || !returning) return;
     returning = false;
     document.documentElement.classList.remove("returning", "sidebar-collapsed");
     document.documentElement.classList.add("starting");

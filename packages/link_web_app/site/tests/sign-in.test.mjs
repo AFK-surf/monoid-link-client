@@ -285,6 +285,7 @@ test("Escape cannot stop a question while its stylesheet is still loading", asyn
   await mount({ home: true });
   await delayPairStyle(run);
   await emit("Pair", "Ask", "007 320", true);
+  await waitFor(read, "#chat-dialog[open]");
   assert(!await visible("#pair-check"));
   await key("Escape", 27);
   assert.deepEqual(await commands("PairStop"), []);
@@ -300,6 +301,7 @@ test("a backdrop press on the placeholder cannot stop the loaded question", asyn
   await mount({ home: true });
   await delayPairStyle(run);
   await emit("Pair", "Ask", "007 320", true);
+  await waitFor(read, "#chat-dialog[open]");
   const outside = type => cdp("Input.dispatchMouseEvent", { type, x: 8, y: 8, button: "left", clickCount: 1 });
   await outside("mousePressed");
   await waitLoadStyle(read);
@@ -795,7 +797,6 @@ for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
     await emit("SignIn", "Out", "", false);
     await run("chat.ready()");
     await tap("#sign-in");
-    await read('new Promise((yes, no) => { let n = 0; const tick = () => sent.some(c => c.t === "SignIn") ? yes() : ++n > 200 ? no(new Error("Timed out waiting for SignIn")) : setTimeout(tick, 10); tick(); })');
     for (const [why, already] of [["Offline", false], ["Later", true], ["Again", false], ["Full", true]]) {
       await emit("SignIn", "Going", "", false);
       await emit("SignIn", "Failed", why, already);

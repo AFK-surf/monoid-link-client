@@ -508,7 +508,7 @@ try {
       logLevel: "warn",
       publicDir: false,
       oxc: {
-        jsx: { runtime: "automatic", importSource: "preact", development: false },
+        jsx: { runtime: "classic", pragma: "h", pragmaFrag: "Fragment", development: false },
       },
       define,
       build: {

@@ -297,6 +297,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const r = state.current;
     if (r !== next) {
       callBtnClickSeq++;
+      sheetsReqSeq++;
       stopActivity();
       r.draft = draft();
       restoreDraft(next);
@@ -483,26 +484,19 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   let meetingMod = null, meetingUI = null, meetingLoadPromise = null, meetingReqSeq = 0;
   let meetingInCall = false, meetingCollapsed = false, meetingActiveRoomId = "";
   let callBtnClickSeq = 0, callBtnLoading = false, callBtnLoadingRoomId = "";
-  let meetingLoadErrEl = null, meetingLoadErrKeyOff = null;
+  let meetingLoadErrEl = null, meetingLoadErrKeyOff = null, meetingErrSeq = 0;
   const meetingPending = new Map();
   const meetingRooms = new Map();
   const meetingAuthoritative = new Set();
   const meetingEventBuffer = new Map();
   const MEETING_BUFFER_LIMIT = 200;
-  const callLabels = ({
-    zh: ["发起通话", "加入通话"],
-    "zh-TW": ["發起通話", "加入通話"],
-    "zh-HK": ["發起通話", "加入通話"],
-    "zh-Hant": ["發起通話", "加入通話"],
-    en: ["Start call", "Join call"],
-    ja: ["通話を開始", "通話に参加"],
-    ko: ["통화 시작", "통화 참여"],
-  })[lang] || ["发起通话", "加入通话"];
+  const callLabels = [w.startCall, w.joinCall];
   const localUrl = name => new URL(name, import.meta.url).href;
   const loadComma = () => (commaMod ? Promise.resolve(commaMod) : import(/* @vite-ignore */ (assets.comma || localUrl("comma.mjs"))).then(m => (commaMod = m)));
   const loadMeeting = () => (meetingMod ? Promise.resolve(meetingMod) : import(/* @vite-ignore */ (assets.meeting || localUrl("meeting.mjs"))).then(m => (meetingMod = m)));
 
   function clearMeetingLoadError() {
+    meetingErrSeq++;
     meetingLoadErrKeyOff?.();
     meetingLoadErrKeyOff = null;
     meetingLoadErrEl?.remove();
@@ -511,30 +505,16 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
 
   function showMeetingLoadError(onRetry) {
     clearMeetingLoadError();
-    const box = element("div", "", "ml-load-err");
-    box.setAttribute("role", "alert");
-    box.append(element("span", w.bad));
-    if (typeof onRetry === "function") box.append(Object.assign(button(w.retry, () => { clearMeetingLoadError(); onRetry(); }, "ml-load-err-retry"), { type: "button" }));
-    const close = Object.assign(button("×", clearMeetingLoadError, "ml-load-err-close"), { type: "button" });
-    label(close, w.close);
-    box.append(close);
-    root.append(box);
-    meetingLoadErrEl = box;
-    const onKey = e => { if (e.key === "Escape") clearMeetingLoadError(); };
-    document.addEventListener("keydown", onKey, true);
-    meetingLoadErrKeyOff = () => document.removeEventListener("keydown", onKey, true);
+    const seq = meetingErrSeq;
+    withSheets(s => {
+      if (seq !== meetingErrSeq) return;
+      const err = s.showMeetingLoadError(onRetry);
+      meetingLoadErrEl = err.el;
+      meetingLoadErrKeyOff = err.off;
+    }, { detached: true, handlesMissing: true, onFail: () => { if (seq === meetingErrSeq) tell(w.bad); } });
   }
 
-  function makeCallSvg() {
-    const ns = "http://www.w3.org/2000/svg";
-    const s = document.createElementNS(ns, "svg");
-    s.setAttribute("viewBox", "0 0 24 24");
-    s.setAttribute("aria-hidden", "true");
-    const p = document.createElementNS(ns, "path");
-    p.setAttribute("d", "M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14v-4ZM5 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z");
-    s.append(p);
-    return s;
-  }
+  const makeCallSvg = () => icon("M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14v-4ZM5 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z");
 
   let callBtn = null;
   function syncCallBtnBusy() {
@@ -731,13 +711,42 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       if (!r.id) start();
     });
   }
-  function openAiSheet(replacing = null) { return withSheets(s => s.openAiSheet(replacing)); }
+  function copyLocalAi(replacing) {
+    closePanel();
+    if (replacing) {
+      if (replacing.ok()) want(true, replacing.remove);
+    } else fromWindow(true);
+  }
+  function openAiSheet(replacing = null) {
+    if (state.clip || state.clearing || state.joining || dialog.open || modalList()) return;
+    const r = state.current, comma = loadComma();
+    comma.catch(() => {});
+    return withSheets(s => s.openAiSheet(replacing, comma), {
+      retry: () => openAiSheet(replacing),
+      onFail: () => {
+        if (state.current === r && state.mode !== "blocked" && !state.clip && !state.joining && !dialog.open && !modalList() && writable(r))
+          panel(w.bad, answer(w.retry, () => { closePanel(); openAiSheet(replacing); }, "primary"), answer(w.copyLocal, () => copyLocalAi(replacing)));
+      },
+    });
+  }
   function handleCommaCallback(query) {
     if (!assets.comma) return Promise.resolve(null);
     commaBack = query;
-    return new Promise(resolve => withSheets(s => resolve(s.handleCommaCallback(query)), true));
+    return new Promise(resolve => withSheets(
+      s => resolve(commaBack === query ? s.handleCommaCallback(query) : null),
+      { detached: true, handlesMissing: true, onFail: (_u, miss) => {
+        if (commaBack === query) commaBack = null;
+        resolve(null);
+        if (miss && state.mode !== "blocked" && !state.clearing) missingSheets();
+      } },
+    ));
   }
-  function resumeComma() { return commaBack ? withSheets(s => s.resumeComma(), true) : null; }
+  function resumeComma() {
+    const q = commaBack;
+    return q ? withSheets(s => (commaBack === q ? s.resumeComma() : null), {
+      detached: true, handlesMissing: true, onFail: () => { if (commaBack === q) commaBack = null; },
+    }) : null;
+  }
 
   // `then`: what is to happen once it is copied, and only then.
   function want(ai, then) {
@@ -1585,8 +1594,26 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   const unsent = () => !!draftSpot();
   const tr5 = m => m[lang] || m.en;
   function startSignIn(click) {
-    if (!state.sign || state.ring || state.mode !== "ready" || state.clearing || state.joining) return false;
-    withSheets(s => s.startSignIn(click));
+    if (!state.sign || state.ring || state.mode !== "ready" || state.clearing || state.joining ||
+        (click && (!sign.isConnected || state.pair)) ||
+        ["Going", "Back", "Rings"].includes(state.sign[0])) return false;
+    // This click will navigate away. Keep unfinished work in its editor.
+    const field = body.querySelector("input");
+    const spot = draftSpot();
+    const nameDirty = field && field.value !== state.name;
+    if (spot || nameDirty) {
+      if (dialog.open) {
+        if (!byId("sign-draft")) {
+          withSheets(s => {
+            if (!dialog.open || byId("sign-draft")) return;
+            const f = body.querySelector("input");
+            body.insertBefore(s.draftWarn(nameDirty && !spot ? null : spot), f ? sign : body.querySelector("button"));
+          }, { handlesMissing: true, onFail: () => tell(w.signDraft) });
+        }
+      } else tell(w.signDraft);
+      return false;
+    }
+    beginPair({ t: "SignIn", a: [] });
     return true;
   }
 
@@ -1612,9 +1639,16 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     },
   };
 
+  function warmSheets() {
+    if (state.mode !== "ready" || state.removed || navigator.connection?.saveData) return;
+    return loadSheet("sheets", false).catch(() => {});
+  }
+
   function warmPair() {
-    if (state.mode !== "ready" || state.removed || !state.canPair || state.pair || navigator.connection?.saveData) return;
-    return Promise.allSettled([loadSheet("pair"), encoder.load().catch(() => encoder.forget())]);
+    if (state.mode !== "ready" || state.removed || navigator.connection?.saveData) return;
+    const jobs = [loadSheet("sheets", false).catch(() => {})];
+    if (state.canPair && !state.pair) jobs.push(loadSheet("pair"), encoder.load().catch(() => encoder.forget()));
+    return Promise.allSettled(jobs);
   }
 
   // Only an explicit command or a live pairing can require the second half.
@@ -1751,19 +1785,100 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.ring?.stop?.();
     state.ring = null;
   }
-  function offerRefresh(now) { return withSheets(s => s.offerRefresh(now)); }
+  // Keep the open sheet and its history entry until the user decides.
+  function offerRefresh(now) {
+    const current = () => state.pair === now || state.devicePage === now;
+    if (!current()) return;
+    dialog.className = "";
+    setText(byId("dialog-title"), state.devicePage ? w.devicesUpdate : w.pairUpdate);
+    if (state.devicePage || now.login) {
+      const warn = now.edited || unsent();
+      const refresh = () => {
+        if (!current()) return;
+        if (!warn && unsent()) return offerRefresh(now);
+        location.reload();
+      };
+      if (warn) {
+        body.replaceChildren(element("p", w.refreshDraft));
+        const cancel = button(w.cancel, now.back || dismiss);
+        const choices = element("div", "", "choices");
+        choices.append(cancel, answer(w.refresh, refresh, "danger", cancel));
+        body.append(choices);
+        dialog.className = "confirm";
+        clicks.shown();
+        quietFocus(cancel);
+      } else body.replaceChildren(button(w.refresh, refresh, "primary"));
+      return;
+    }
+    // Only a click may take a clean page to /pair automatically. A missing
+    // file on /pair itself must not loop. Never put a scan back in the URL.
+    if (unsent()) {
+      const cancel = button(w.cancel, dismiss);
+      panel(w.pairUpdate, element("p", w.pairDraft), cancel);
+      cancel.focus();
+    } else if (state.pairEntry === "PairScan") panel(w.pairAgain);
+    else if (state.pairEntry === "menu") location.replace("/pair");
+    else panel(w.pairUpdate, answer(w.refresh, () => { state.pairEntry = "menu"; offerRefresh(now); }, "primary"));
+  }
+  function missingSheets(opts) {
+    if (state.pair?.t === "Moving") return panel(w.opening);
+    if (!dialog.open) panel(w.pairUpdate);
+    const now = state.pair || state.devicePage || (state.pair = { t: "Loading", login: true, ...opts });
+    offerRefresh(now);
+  }
   function incoming(now) {
     const ring = state.ring = { now };
-    return withSheets(s => s.incoming(now, ring), true);
+    return withSheets(s => s.incoming(now, ring), {
+      detached: true,
+      handlesMissing: true,
+      onFail: () => {
+        if (state.ring !== ring || state.mode === "blocked" || state.clearing || state.joining) return;
+        const slot = element("section");
+        slot.id = "ring";
+        slot.append(button(w.retry, () => { if (state.ring === ring) { clearRing(); incoming(now); } }));
+        ring.stop = () => slot.remove();
+        ring.place = () => {
+          const next = state.ring !== ring || state.joining || state.clearing || state.mode === "blocked" ||
+            root.querySelector("dialog[open]:not(#chat-list)") ? null : modalList() ? list : byId("conversation");
+          if (!next) slot.remove();
+          else if (slot.parentNode !== next) {
+            if (next === list) rows.before(slot);
+            else next.append(slot);
+          }
+        };
+        ring.place();
+      },
+    });
   }
   function pairPanel(now) {
     if (now.t === "Moving" && state.pair?.t === "Moving") return;
     state.pair = now;
+    if (now.t === "Phone") {
+      dialog.removeAttribute("closedby");
+      byId("dialog-close").disabled = false;
+      showStart(state.current);
+      panel(w.pairToPhone, element("p", w.phoneHow));
+      dialog.className = "pair";
+      return;
+    }
     if (now.t === "Moving") {
       dialog.setAttribute("closedby", "none");
       byId("dialog-close").disabled = true;
     }
-    return withSheets(s => s.pairPanel(now), true);
+    return withSheets(s => s.pairPanel(now), {
+      detached: true,
+      handlesMissing: true,
+      onFail: (_url, isMissing) => {
+        if (state.pair !== now) return;
+        now.question = null;
+        if (now.t === "Moving") return panel(w.opening);
+        const signingIn = now.t === "SignIn" || now.t === "Rung" || ["Back", "Rings"].includes(state.sign?.[0]);
+        if (!signingIn && isMissing) return offerRefresh(now);
+        if (state.pair === now) panel(w.bad, answer(w.retry, () => {
+          if (state.pair === now) pairPanel(now);
+        }, "primary"));
+      },
+    });
   }
 
   function answer(text, action, cls, cancel = byId("dialog-close")) {
@@ -1796,8 +1911,9 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   let sheetCtx;
-  function withSheets(run, detached = false) {
+  function withSheets(run, opts = {}) {
     if (sheetsMod) return run(sheetsMod);
+    const detached = !!opts.detached;
     const seq = detached ? 0 : ++sheetsReqSeq;
     sheetsLoad ||= loadSheet("sheets", false).then(m => (sheetsMod = m.createSheets(sheetCtx)), err => {
       sheetsLoad = null;
@@ -1807,20 +1923,44 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       if (detached || seq === sheetsReqSeq) run(mod);
     }, async url => {
       if (!detached && seq !== sheetsReqSeq) return;
-      if (await missing(url)) {
-        panel(w.pairUpdate, answer(w.refresh, () => location.reload(), "primary"));
-        return;
-      }
+      const isMissing = await missing(url);
       if (!detached && seq !== sheetsReqSeq) return;
-      panel(w.bad, answer(w.retry, () => withSheets(run, detached), "primary"));
+      if (isMissing && !opts.handlesMissing) return missingSheets(opts.missingOpts);
+      if (opts.onFail) return opts.onFail(url, isMissing);
+      panel(w.bad, answer(w.retry, () => {
+        closePanel();
+        if (opts.retry) opts.retry();
+        else withSheets(run, opts);
+      }, "primary"));
     });
   }
-  function confirm(...a) { return withSheets(s => s.confirm(...a)); }
-  function menu(...a) { return withSheets(s => s.menu(...a)); }
-  function showPrivacy() { return withSheets(s => s.showPrivacy()); }
-  function confirmClear() { return withSheets(s => s.confirmClear()); }
-  function askDelete(r) { return withSheets(s => s.askDelete(r)); }
-  const openDevices = (...a) => withSheets(s => s.openDevices(...a));
+  function confirm(...a) { return withSheets(s => s.confirm(...a), { retry: () => confirm(...a) }); }
+  function menu(...a) { return withSheets(s => s.menu(...a), { retry: () => menu(...a) }); }
+  function showPrivacy() { return withSheets(s => s.showPrivacy(), { retry: showPrivacy }); }
+  function confirmClear() { return withSheets(s => s.confirmClear(), { retry: confirmClear }); }
+  function askDelete(r) { return withSheets(s => s.askDelete(r), { retry: () => askDelete(r) }); }
+  function openDevices() {
+    const field = body.querySelector("input");
+    if (!field || !(state.devices?.length > 1)) return;
+    if (state.save?.disabled && body.contains(state.save)) return;
+    const draft = field.value;
+    const retry = () => {
+      profile(true, true);
+      const f = body.querySelector("input");
+      if (f) f.value = draft;
+      openDevices();
+    };
+    const missingOpts = {
+      edited: draft !== state.name,
+      back: () => {
+        if (state.pair?.t === "Loading") state.pair = null;
+        profile(true, true);
+        const f = body.querySelector("input");
+        if (f) f.value = draft;
+      },
+    };
+    return withSheets(s => s.openDevices(draft), { retry, missingOpts });
+  }
   function deviceEntry() {
     const entry = byId("open-devices");
     if (state.devices?.length > 1) {
@@ -1836,14 +1976,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       state.updateOptions?.();
     }
   }
-
-  const incompleteLink = {
-    zh: "这个链接不完整。\n请让对方再发一个链接。",
-    "zh-TW": "這個連結不完整。\n請對方再傳一個連結。",
-    en: "This link is incomplete.\nAsk them to send a new one.",
-    ja: "このリンクは不完全です。\n相手に新しいリンクを送ってもらってください。",
-    ko: "이 링크가 불완전해요.\n상대방에게 새 링크를 보내 달라고 하세요.",
-  };
 
   // Both root sheets dismiss on the backdrop, Escape, Back or a downward drag.
   const handle = dialog.querySelector("header");
@@ -2002,6 +2134,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   function cleared(removed = false, by = "") {
+    sheetsReqSeq++;
     finishInvite(null);
     tabDraft = null;
     commaBack = null;
@@ -2032,8 +2165,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.name = state.readyRoom = state.identity = "";
     chosen = undefined;
     saveAvatar(null);
-    clearLayoutHint();
     refreshAvatar();
+    clearLayoutHint();
     state.ws = undefined;
     state.doubts.clear();
     state.activity.clear();
@@ -2554,7 +2687,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     draw();
     if (bareJoin) {
       bareJoin = false;
-      state.linkError = tr5(incompleteLink);
+      state.linkError = w.incompleteLink;
       badLink();
     } else if (openPrivacy) {
       openPrivacy = false;
@@ -2562,15 +2695,17 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     }
     // A returning device already needs the sync module. Leave the QR
     // encoder and pairing UI on demand for that visit.
-    if (!phone && !scanning && !syncing && state.canPair && !navigator.connection?.saveData) {
+    if (!scanning && !syncing && !navigator.connection?.saveData) {
       setTimeout(() => {
-        if (window.requestIdleCallback) window.requestIdleCallback(warmPair);
-        else warmPair();
+        if (!phone && window.requestIdleCallback) window.requestIdleCallback(warmPair);
+        else if (!phone) warmPair();
+        else warmSheets();
       }, 2000);
     }
   }
 
   function block(locked) {
+    sheetsReqSeq++;
     clearReturning();
     closeSite();
     stopActivity();
@@ -2671,6 +2806,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   byId("app-me").onclick = quickProfile;
   byId("profile").onclick = () => profile();
   byId("more").onclick = () => menu();
+  const warmSheetOnDown = () => { if (state.mode === "ready" && !sheetsMod && !sheetsLoad) loadSheet("sheets", false).catch(() => {}); };
+  for (const el of [byId("more"), ai, homeAI, homeInvite]) el?.addEventListener("pointerdown", warmSheetOnDown, { passive: true });
   byId("list-close").onclick = () => {
     if (!mobile.matches) {
       sidebarCollapsed = true;
@@ -2734,17 +2871,14 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     showAgentName, showAIAction, memberName, agentName, canFold, ended, named, peerName,
     roomAIs, roomName, waiting, canRecall, recall, want, canPair, startPair,
     loadComma, loadSheet, missing, command, clear, disconnected, historyLevel,
-    panel, answer, quietFocus, dismiss, profile,
-    getCurrentAvatar: () => currentAvatar,
-    setPrivacyMark: m => { privacyMark = m; },
-    isPrivacyMark: m => privacyMark === m,
-    root, list, rows, composer, sign, encoder, phone, get, select, tell, icon, requestInvite,
-    fromWindow, modalList, writable, closePanel, sheet, draftSpot, unsent, showStart,
-    install, beginPair, clearRing,
-    getCommaBack: () => commaBack,
-    setCommaBack: v => { commaBack = v; },
-    getCommaMod: () => commaMod,
-    setCommaMod: v => { commaMod = v; },
+    panel, answer, quietFocus, dismiss, profile, root, list, rows, composer,
+    encoder, phone, get, select, tell, icon, requestInvite, modalList, writable,
+    closePanel, sheet, draftSpot, unsent, showStart, install, clearRing,
+    startSignIn, offerRefresh, copyLocalAi, clearMeetingLoadError,
+    av: () => currentAvatar,
+    pm: (...a) => (a.length ? (privacyMark = a[0]) : privacyMark),
+    cb: (...a) => (a.length ? (commaBack = a[0]) : commaBack),
+    cm: (...a) => (a.length ? (commaMod = a[0]) : commaMod),
   };
   return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, handleCommaCallback, openCallHandoff, saveDraft, lock: () => block(true), fail: () => block(false) };
 }

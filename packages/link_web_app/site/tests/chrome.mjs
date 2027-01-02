@@ -44,7 +44,7 @@ export async function readJsx(name) {
     const raw = await source(name);
     const out = await transformWithOxc(raw, name, {
       lang: "jsx",
-      jsx: { runtime: "automatic", importSource: "preact" },
+      jsx: { runtime: "classic", pragma: "h", pragmaFrag: "Fragment", development: false },
     });
     jsxCache.set(name, rewriteImports(out.code));
   }
@@ -281,7 +281,8 @@ export function uiBrowser(t) {
 
 async function page(t, serve, ui) {
   const html = serve ? null : await source("app.html");
-  async function serveSource({ url }, res) {
+  async function serveSource({ url: rawUrl }, res) {
+    const url = rawUrl.split("?")[0];
     res.setHeader("Content-Security-Policy", "default-src 'self'");
     // Only successful, static UI assets can be reused. Each navigation,
     // error response and startup download still goes through its server.
@@ -473,5 +474,5 @@ async function page(t, serve, ui) {
     }
   }
   const type = text => cdp("Input.insertText", { text });
-  return { cdp, open, back, read, frame, tap, tapAndLoad, key, type, navigation };
+  return { cdp, open, back, read, frame, tap, tapAndLoad, key, type, navigation, events };
 }

@@ -1,5 +1,6 @@
 // Invar arrow (MIT, © 2026 AFK-surf contributors).
-import { Component, createRef, render } from "preact";
+// Uses Preact and @preact/signals-core (MIT).
+import { Component, Fragment, createRef, h, render } from "preact";
 import { avatarFor } from "./avatar.mjs";
 import { alignment, bare, bareAddress, cells, rich, tableRule, webLink } from "./markdown.mjs";
 import { meetingEventText } from "./rooms.mjs";
@@ -186,10 +187,10 @@ function AgentName({ name, link }) {
   return (
     <bdi class="agent-name" title={name}>
       {split ? (
-        <>
+        <Fragment>
           <span>{link.owner}</span>
           {name.slice(link.owner.length)}
-        </>
+        </Fragment>
       ) : (
         name
       )}
@@ -275,7 +276,7 @@ function Delivery({ m, ended, waiting, getRoomId, words, send, copy }) {
 
   const hasActions = showCopy || m.can_discard || (m.can_retry && !ended);
   return (
-    <>
+    <Fragment>
       {statusText && !waiting ? <div class={statusClass}>{statusText}</div> : null}
       {hasActions ? (
         <div class="msg-actions">
@@ -294,7 +295,7 @@ function Delivery({ m, ended, waiting, getRoomId, words, send, copy }) {
           ) : null}
         </div>
       ) : null}
-    </>
+    </Fragment>
   );
 }
 
@@ -400,7 +401,7 @@ export class MessageRow extends Component {
       >
         {row.time ? <time>{formatTime(m.sent_at_ms, lang)}</time> : null}
         {m.agent ? (
-          <>
+          <Fragment>
             <div class="msg-author">
               <span class="ai-avatar">
                 <RobotGlyph />
@@ -408,9 +409,9 @@ export class MessageRow extends Component {
               {author}
             </div>
             <MarkdownBody body={m.shown_body} words={words} copy={copy} />
-          </>
+          </Fragment>
         ) : (
-          <>
+          <Fragment>
             <HumanLine
               mine={mine}
               peerAvatarIdx={peerAvatarIdx}
@@ -430,25 +431,15 @@ export class MessageRow extends Component {
                 copy={copy}
               />
             ) : null}
-          </>
+          </Fragment>
         )}
       </div>
     );
   }
 }
 
-export function WindowRows({ items }) {
-  return (
-    <>
-      {items.map((item) => (
-        <MessageRow key={item.row.key} item={item} />
-      ))}
-    </>
-  );
-}
-
 export function renderWindow(items, container) {
-  render(items ? <WindowRows items={items} /> : null, container);
+  render(items ? items.map((item) => <MessageRow key={item.row.key} item={item} />) : null, container);
 }
 
 export function mountJumpButton(label, onJump, host) {

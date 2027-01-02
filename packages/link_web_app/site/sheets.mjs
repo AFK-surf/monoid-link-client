@@ -67,14 +67,14 @@ export function createSheets(ctx) {
     quietFocus,
     dismiss,
     profile,
-    getCurrentAvatar,
-    setPrivacyMark,
-    isPrivacyMark,
+    av,
+    pm,
+    cb,
+    cm,
     root,
     list,
     rows,
     composer,
-    sign,
     encoder,
     phone,
     get,
@@ -82,7 +82,6 @@ export function createSheets(ctx) {
     tell,
     icon,
     requestInvite,
-    fromWindow,
     modalList,
     writable,
     closePanel,
@@ -91,13 +90,19 @@ export function createSheets(ctx) {
     unsent,
     showStart,
     install,
-    beginPair,
     clearRing,
-    getCommaBack,
-    setCommaBack,
-    getCommaMod,
-    setCommaMod,
+    startSignIn,
+    offerRefresh,
+    copyLocalAi,
+    clearMeetingLoadError,
   } = ctx;
+  const getCurrentAvatar = av;
+  const setPrivacyMark = (m) => pm(m);
+  const isPrivacyMark = (m) => pm() === m;
+  const getCommaBack = () => cb();
+  const setCommaBack = (v) => cb(v);
+  const getCommaMod = () => cm();
+  const setCommaMod = (v) => cm(v);
 
   function confirm(title, name, detail, yes, action) {
     const value = (item) => (typeof item === "function" ? item() : item);
@@ -209,7 +214,7 @@ export function createSheets(ctx) {
     account.append(menuIcon());
     const pair = button(syncLabel, startPair);
     pair.id = "menu-pair";
-    pair.prepend(menuIcon("M8 3h8q2 0 2 2v14q0 2-2 2H8q-2 0-2-2V5q-2-2 2-2Zm3 15h2"));
+    pair.prepend(menuIcon("M8 3h8q2 0 2 2v14q0 2-2 2H8q-2 0-2-2V5q0-2 2-2Zm3 15h2"));
     updates.push(() => {
       pair.hidden = !state.signedIn;
       pair.disabled = !canPair();
@@ -397,11 +402,13 @@ export function createSheets(ctx) {
   }
 
   // Loading a list must never replace a later prompt, or revive a closed one.
-  async function openDevices() {
+  async function openDevices(initialDraft) {
     const field = body.querySelector("input");
-    if (!field || !(state.devices?.length > 1)) return;
-    if (state.save?.disabled && body.contains(state.save)) return;
-    const draft = field.value;
+    if (initialDraft === undefined) {
+      if (!field || !(state.devices?.length > 1)) return;
+      if (state.save?.disabled && body.contains(state.save)) return;
+    } else if (!(state.devices?.length > 1)) return;
+    const draft = initialDraft !== undefined ? initialDraft : field.value;
     panel(w.devices);
     const back = () => {
       if (state.devicePage !== page) return;
@@ -519,22 +526,42 @@ export function createSheets(ctx) {
     showPrivacy,
     confirmClear,
     askDelete,
-    copyLocalAi,
     openAiSheet,
     handleCommaCallback,
     resumeComma,
     draftWarn,
-    startSignIn,
-    offerRefresh,
     incoming,
     pairPanel,
+    showMeetingLoadError,
   };
 
-  function copyLocalAi(replacing) {
-    closePanel();
-    if (replacing) {
-      if (replacing.ok()) want(true, replacing.remove);
-    } else fromWindow(true);
+  function showMeetingLoadError(onRetry) {
+    const box = element("div", "", "ml-load-err");
+    box.setAttribute("role", "alert");
+    box.append(element("span", w.bad));
+    if (typeof onRetry === "function")
+      box.append(
+        Object.assign(
+          button(
+            w.retry,
+            () => {
+              clearMeetingLoadError();
+              onRetry();
+            },
+            "ml-load-err-retry",
+          ),
+          { type: "button" },
+        ),
+      );
+    const close = Object.assign(button("×", clearMeetingLoadError, "ml-load-err-close"), { type: "button" });
+    label(close, w.close);
+    box.append(close);
+    root.append(box);
+    const onKey = (e) => {
+      if (e.key === "Escape") clearMeetingLoadError();
+    };
+    document.addEventListener("keydown", onKey, true);
+    return { el: box, off: () => document.removeEventListener("keydown", onKey, true) };
   }
 
   function commaHooks(replacing = null) {
@@ -581,7 +608,7 @@ export function createSheets(ctx) {
     };
   }
 
-  async function openAiSheet(replacing = null) {
+  async function openAiSheet(replacing = null, commaReady = null) {
     if (state.clip || state.clearing || state.joining || dialog.open || modalList()) return;
     const r = state.current;
     const current = () =>
@@ -595,7 +622,7 @@ export function createSheets(ctx) {
       (replacing ? replacing.ok() : !roomAIs(r, w).mine.length);
     let module;
     try {
-      module = await loadComma();
+      module = await (commaReady || loadComma());
     } catch {
       if (current())
         panel(
@@ -622,10 +649,11 @@ export function createSheets(ctx) {
     return loadComma().then(
       (m) => {
         setCommaMod(m);
-        return resumeComma();
+        return getCommaBack() === query ? resumeComma() : null;
       },
       () => {
-        setCommaBack(null);
+        if (getCommaBack() === query) setCommaBack(null);
+        return null;
       },
     );
   }
@@ -656,80 +684,6 @@ export function createSheets(ctx) {
       p.append(" ", go);
     }
     return p;
-  }
-
-  function startSignIn(click) {
-    if (
-      !state.sign ||
-      state.ring ||
-      state.mode !== "ready" ||
-      state.clearing ||
-      state.joining ||
-      (click && (!sign.isConnected || state.pair)) ||
-      ["Going", "Back", "Rings"].includes(state.sign[0])
-    )
-      return false;
-    // This click will navigate away. Keep unfinished work in its editor.
-    const field = body.querySelector("input");
-    const spot = draftSpot();
-    const nameDirty = field && field.value !== state.name;
-    if (spot || nameDirty) {
-      if (dialog.open) {
-        if (!byId("sign-draft")) {
-          body.insertBefore(draftWarn(nameDirty && !spot ? null : spot), field ? sign : body.querySelector("button"));
-        }
-      } else tell(w.signDraft);
-      return false;
-    }
-    beginPair({ t: "SignIn", a: [] });
-    return true;
-  }
-
-  // Keep the open sheet and its history entry until the user decides.
-  function offerRefresh(now) {
-    const current = () => state.pair === now || state.devicePage === now;
-    if (!current()) return;
-    dialog.className = "";
-    setText(byId("dialog-title"), state.devicePage ? w.devicesUpdate : w.pairUpdate);
-    if (state.devicePage || now.login) {
-      const warn = now.edited || unsent();
-      const refresh = () => {
-        if (!current()) return;
-        if (!warn && unsent()) return offerRefresh(now);
-        location.reload();
-      };
-      if (warn) {
-        body.replaceChildren(element("p", w.refreshDraft));
-        const cancel = button(w.cancel, now.back || dismiss);
-        const choices = element("div", "", "choices");
-        choices.append(cancel, answer(w.refresh, refresh, "danger", cancel));
-        body.append(choices);
-        dialog.className = "confirm";
-        clicks.shown();
-        quietFocus(cancel);
-      } else body.replaceChildren(button(w.refresh, refresh, "primary"));
-      return;
-    }
-    // Only a click may take a clean page to /pair automatically. A missing
-    // file on /pair itself must not loop. Never put a scan back in the URL.
-    if (unsent()) {
-      const cancel = button(w.cancel, dismiss);
-      panel(w.pairUpdate, element("p", w.pairDraft), cancel);
-      cancel.focus();
-    } else if (state.pairEntry === "PairScan") panel(w.pairAgain);
-    else if (state.pairEntry === "menu") location.replace("/pair");
-    else
-      panel(
-        w.pairUpdate,
-        answer(
-          w.refresh,
-          () => {
-            state.pairEntry = "menu";
-            offerRefresh(now);
-          },
-          "primary",
-        ),
-      );
   }
 
   async function incoming(now, existingRing) {
@@ -808,11 +762,6 @@ export function createSheets(ctx) {
     if (moving) dialog.setAttribute("closedby", "none");
     else dialog.removeAttribute("closedby");
     byId("dialog-close").disabled = moving;
-    if (now.t === "Phone") {
-      panel(w.pairToPhone, element("p", w.phoneHow));
-      dialog.className = "pair";
-      return;
-    }
     panel(moving ? "" : "…");
     if (moving) {
       dialog.className = "pair-wait";

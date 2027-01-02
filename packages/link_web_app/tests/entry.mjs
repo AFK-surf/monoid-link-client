@@ -2051,8 +2051,9 @@ for (const [page, route, width, retry] of [
     const pairing = ["pair.css", "link_web_qr.wasm"].map(name => asset(html, name));
     const pair = asset(html, "link_web_pair.wasm");
     const devices = ["devices.mjs", "devices.css"].map(name => asset(html, name));
+    const sheetsAsset = asset(html, "sheets.mjs");
     const sizes = new Map();
-    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing, pair, ...devices]) {
+    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing, pair, ...devices, sheetsAsset]) {
       const encoded = file(url + ".br");
       assert(brotliDecompressSync(encoded).equals(file(url)), "Stale compressed file for " + url);
       sizes.set(url, encoded.length);
@@ -2070,7 +2071,7 @@ for (const [page, route, width, retry] of [
       assert(!file(script).includes(core), "Core updates must not invalidate " + script);
       assert(!file(script).includes(".privateDraft"), "Private draft switching must stay out of " + script);
       const bytes = shared + sizes.get(script) + largest;
-      const idle = sizes.get(dialogs[i]) + sizes.get(pairing[0]) + sizes.get(pairing[1]);
+      const idle = sizes.get(dialogs[i]) + sizes.get(pairing[0]) + sizes.get(pairing[1]) + sizes.get(sheetsAsset);
       t.diagnostic(script + " with page, styles, icon, largest avatar and core: " + bytes + " bytes, plus " + idle +
         " idle, total " + (bytes + idle) + " bytes (Brotli)");
       const sync = bytes + sizes.get(pair);
@@ -2136,7 +2137,7 @@ for (const [page, route, width, retry] of [
 
     // The idle callback may prepare the dialog but never the second core.
     if (width === 1280) {
-      const files = [dialogs[modules.indexOf(loaded[0])], ...pairing];
+      const files = [dialogs[modules.indexOf(loaded[0])], ...pairing, sheetsAsset];
       await read(`new Promise(resolve => {
         const check = () => window.idlePair ? resolve() : requestAnimationFrame(check);
         check();
