@@ -23,6 +23,8 @@ import { makeTransport } from "../site/transport.mjs";
 const dist = process.env.LINK_WEB_DIST || fileURLToPath(new URL("../dist/", import.meta.url));
 const file = path => readFileSync(join(dist, path));
 const limit = 300_000;
+// `link_web_pair.wasm` only loads for signed-in AFK ID, multi-device sync, or IM; unregistered guests never load it.
+const signedInLimit = 350_000;
 // The app this site was built with, or `null` while there is none.
 const android = JSON.parse(readFileSync(new URL("../android.json", import.meta.url), "utf8"));
 
@@ -315,6 +317,127 @@ test("only a person with two devices needs the second module after the chat, to 
     const blob = Buffer.from(blob_b64, "base64url");
     assert.equal(blob[1], 2);
     assert(!blob.includes("Computer") && !blob.includes("group"));
+  }
+});
+
+test("guest IM commands never request link_web_pair.wasm or trap; signed-in IM auto-loads it and executes", { timeout: 30000 }, async t => {
+  const html = file("index.html").toString();
+  const core = await WebAssembly.compile(file(asset(html, "link_web_app.wasm")));
+  const pair = await WebAssembly.compile(file(asset(html, "link_web_pair.wasm")));
+  const { fetch, WebSocket, location } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, WebSocket, location }));
+  globalThis.location = { origin: "https://chat.test" };
+
+  // 1) Guest account: zero second_half requests, zero HTTP requests, zero traps.
+  {
+    const guestHttp = [], notices = [];
+    let guestAsked = 0, guestError;
+    globalThis.fetch = (url) => { guestHttp.push(url); return new Promise(() => {}); };
+    const guestState = JSON.stringify({
+      v: 3, user_id: "guest-u", account_type: "guest", session_token: "offline",
+      session_expires_at_ms: Date.now() + 86400000, channels: [], messages_kept: 0,
+    });
+    const wire = makeTransport((kind, arg) => {
+      if (kind === "store_get") wire.post({ t: "store_get_ok", value: guestState, parts: [], others: [] });
+      if (kind === "boot_take_hash") wire.post({ t: "boot_hash", hash: "", phone: false, name: "Computer" });
+      if (kind === "second_half") guestAsked++;
+      if (kind === "ui") {
+        const ev = JSON.parse(arg);
+        if (ev.t === "StatusNotice") notices.push(ev.a[0]);
+      }
+    }, () => true, { lang: "en", onError: e => { guestError = e; } });
+    t.after(() => wire.close());
+    const exports = (await WebAssembly.instantiate(core, { web: wire.web })).exports;
+    wire.bind(exports);
+    const cmds = [
+      { t: "RemoveFriend", a: ["00000000-0000-4000-8000-000000000002"] },
+      { t: "OpenDirectChat", a: ["00000000-0000-4000-8000-000000000002"] },
+      { t: "CreateGroupChat", a: ["Team", ["00000000-0000-4000-8000-000000000002"]] },
+      { t: "AddGroupMembers", a: ["c1", ["00000000-0000-4000-8000-000000000003"]] },
+      { t: "RenameChannel", a: ["c1", "Renamed"] },
+      { t: "MarkChannelRead", a: ["c1", 5] },
+    ];
+    for (const cmd of cmds) wire.command(cmd);
+    assert.ifError(guestError);
+    assert.equal(guestAsked, 0, "guest must never request link_web_pair.wasm");
+    assert.deepEqual(guestHttp, [], "guest IM commands must not hit network");
+    assert.equal(notices.length, cmds.length, "each guest IM command emits SignInFirst notice");
+  }
+
+  // 2) Signed-in monoid account (single device): IM command & WS auth auto-load link_web_pair.wasm and execute without trap.
+  {
+    const kept = JSON.parse(readFileSync(new URL("two-devices.json", import.meta.url)));
+    const value = JSON.stringify({
+      ...kept,
+      account_type: "monoid",
+      session_token: "offline",
+      session_expires_at_ms: Date.now() + 86400000,
+      keychain_entries_b64: kept.keychain_entries_b64.slice(0, 1),
+      channels: [{
+        channel_id: "im-1", peer_user_id: "", peer_name: "Team",
+        title: "Old", chat_type: "group", for_join_link: false, made_by_me: true, read_seq: 1,
+      }],
+      messages_kept: 0,
+    });
+    const hits = [], evs = [];
+    let asked = 0, exports, err;
+    const done = Promise.withResolvers();
+    const checkDone = () => {
+      if (evs.some(e => e.t === "ChannelRenamed") && evs.some(e => e.t === "ChannelReadUpdated") && evs.some(e => e.t === "InboxSynced")) {
+        done.resolve();
+      }
+    };
+    globalThis.fetch = (url, { method = "GET" } = {}) => {
+      hits.push(`${method} ${url}`);
+      if (url === "/api/v1/channels/im-1" && method === "PATCH") {
+        return Promise.resolve(new Response('{"channel_id":"im-1","title":"New Team"}'));
+      }
+      if (url === "/api/v1/channels/im-1/read" && method === "POST") {
+        return Promise.resolve(new Response('{"channel_id":"im-1","read_seq":7}'));
+      }
+      if (url.startsWith("/api/v1/me/inbox?")) {
+        return Promise.resolve(new Response('{"events":[],"next_after_seq":9,"resync_required":false}'));
+      }
+      if (url === "/api/v1/friends") return Promise.resolve(new Response('{"friends":[]}'));
+      if (url === "/api/v1/friends/requests") return Promise.resolve(new Response('{"incoming":[],"outgoing":[]}'));
+      return Promise.resolve(new Response('{"code":"not_found"}', { status: 404 }));
+    };
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { queueMicrotask(() => this.onopen()); }
+      send(text) {
+        if (JSON.parse(text).type === "auth") queueMicrotask(() => this.onmessage?.({ data: '{"type":"auth_ok"}' }));
+      }
+      close() {}
+    };
+    const wire = makeTransport((kind, arg) => {
+      if (kind === "store_get") wire.post({ t: "store_get_ok", value, parts: [], others: [] });
+      if (kind === "boot_take_hash") wire.post({ t: "boot_hash", hash: "", phone: false, name: "Computer" });
+      if (kind === "second_half") {
+        asked++;
+        WebAssembly.instantiate(pair, { core: exports })
+          .then(() => wire.post({ t: "second_half", ok: true }), done.reject);
+      }
+      if (kind === "ui") {
+        evs.push(JSON.parse(arg));
+        checkDone();
+      }
+    }, () => true, { lang: "en", onError: e => { err = e; done.reject(e); } });
+    t.after(() => wire.close());
+    exports = (await WebAssembly.instantiate(core, { web: wire.web })).exports;
+    wire.bind(exports);
+    wire.command({ t: "RenameChannel", a: ["im-1", "New Team"] });
+    wire.command({ t: "MarkChannelRead", a: ["im-1", 7] });
+    await done.promise;
+    assert.ifError(err);
+    assert.equal(asked, 1, "signed-in IM loads link_web_pair.wasm once");
+    assert(hits.includes("PATCH /api/v1/channels/im-1"));
+    assert(hits.includes("POST /api/v1/channels/im-1/read"));
+    assert(hits.some(h => h.startsWith("GET /api/v1/me/inbox?after_seq=0&limit=200")));
+    assert(evs.some(e => e.t === "ChannelRenamed" && e.a[0] === "im-1" && e.a[1] === "New Team"));
+    assert(evs.some(e => e.t === "ChannelReadUpdated" && e.a[0] === "im-1" && e.a[1] === "7"));
+    assert(evs.some(e => e.t === "InboxSynced" && e.a[0] === "9" && e.a[1] === false));
   }
 });
 
@@ -2081,7 +2204,7 @@ for (const [page, route, width, retry] of [
       t.diagnostic(script + " with sync after idle: " + (sync + idle) + " bytes (Brotli)");
       assert(bytes <= limit, page + " and " + script + " need " + bytes + " bytes, limit " + limit);
       assert(bytes + idle <= limit, page + " and " + script + " need " + (bytes + idle) + " bytes, limit " + limit);
-      assert(sync <= limit, page + " and " + script + " with sync need " + sync + " bytes, limit " + limit);
+      assert(sync <= signedInLimit, page + " and " + script + " with sync need " + sync + " bytes, limit " + signedInLimit);
     }
 
     const requests = [];

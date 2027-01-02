@@ -1,0 +1,637 @@
+// IM phase 1 core wiring for signed-in AFK ID accounts (compact for Wasm budget).
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+fn im_ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let mut out = b
+  let mut dirty = false
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      if !dirty {
+        out = Bytes::new(b.length())
+        b.blit_to(out, 0, 0, b.length())
+        dirty = true
+      }
+      out[i] = (c + 32).to_byte()
+    }
+  }
+  if dirty { out.to_string() } else { s }
+}
+
+fn im_norm_valid_handle(raw : String) -> String {
+  let s = raw.trim().to_string()
+  let h = im_ascii_lower(if s.starts_with("@") { s.slice(1, s.length()) } else { s })
+  if h.length() < 3 || h.length() > 24 { return "" }
+  for i in 0..<h.length() {
+    let c = h.code_unit_at(i)
+    if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return "" }
+  }
+  h
+}
+
+fn im_notice_err(r : WebRuntime, st : Int, resp : String) -> Unit {
+  (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
+}
+
+fn im_unique_other_uids(my_uid : String, raw : ImmArray[String]) -> Array[String] {
+  let out : Array[String] = []
+  for u in raw {
+    let clean = u.trim().to_string()
+    if clean != "" && clean != my_uid && !has_str(out, clean) { out.push(clean) }
+  }
+  out
+}
+
+fn im_sync_or_claim(r : WebRuntime, cid : String) -> Unit {
+  if r.state.find_channel(cid) is Some(_) {
+    sync_channel(r, cid, fn(_ok : Bool) { () })
+  } else {
+    claim_unseen_channel(r, cid, fn(_ok : Bool) { () })
+  }
+}
+
+fn im_call_refresh(r : WebRuntime, method : String, path : String, body : String) -> Unit {
+  let gen = r.state_gen
+  api_request(r, method, path, body, true, true, fn(st : Int, resp : String) -> Unit {
+    if gen != r.state_gen { return () }
+    if parse_http_status_ok(st) { sync_im_friends(r) } else { im_notice_err(r, st, resp) }
+  })
+}
+
+fn im_save_title(r : WebRuntime, cid : String, title : String) -> Unit {
+  if r.state.find_channel(cid) is Some(ch) {
+    ch.title = title
+    r.state.upsert_channel(ch)
+    save_state(r)
+  }
+  (r.emit)(link_ui::Ev::ChannelRenamed(cid, title))
+}
+
+fn im_save_read(r : WebRuntime, cid : String, seq : Int64) -> Unit {
+  if r.state.find_channel(cid) is Some(ch) && seq > ch.read_seq {
+    ch.read_seq = seq
+    r.state.upsert_channel(ch)
+    save_state(r)
+  }
+  (r.emit)(link_ui::Ev::ChannelReadUpdated(cid, seq))
+}
+
+fn im_bad(r : WebRuntime) -> Unit {
+  (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::NameInvalid))
+}
+
+fn im_guest_reject(r : WebRuntime, cmd : link_ui::Cmd) -> Unit {
+  match cmd {
+    link_ui::Cmd::LookupHandle(_) =>
+      (r.emit)(link_ui::Ev::HydrateLookupResult(link_ui::HandleLookupResult::{ ..link_ui::empty_lookup_result(), error: "sign_in_required" }))
+    link_ui::Cmd::SetHandle(_) =>
+      (r.emit)(link_ui::Ev::HandleSaveDone(Err(link_ui::HandleSaveError::SignedOut)))
+    _ => ()
+  }
+  (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFirst))
+}
+
+fn im_request_sync(r : WebRuntime, friends : Bool, inbox : Bool) -> Unit {
+  if !is_signed_in_monoid(r.state) { return () }
+  if is_whole(r.page) {
+    if friends { sync_im_friends(r) }
+    if inbox { sync_inbox(r) }
+  } else {
+    if friends { r.im_friends_due = true }
+    if inbox { r.im_inbox_due = true }
+  }
+}
+
+fn maybe_apply_channel_im_meta(r : WebRuntime, ch : StoredChannel, info : json::Json) -> Unit {
+  if !is_signed_in_monoid(r.state) { return () }
+  if is_whole(r.page) {
+    apply_channel_im_meta(r, ch, info)
+  } else {
+    let ct = info.get_str("chat_type").unwrap_or("")
+    let rs = json_get_i64_any(info, "read_seq")
+    let title = info.get_str("title").unwrap_or("")
+    if (ct != "" && ct != "pair") || rs > ch.read_seq || (title != "" && title != ch.title) {
+      r.im_refresh_due = true
+      let _ = is_whole(r.page)
+    }
+  }
+}
+
+fn im_second_half(r : WebRuntime, there : Bool) -> Unit {
+  let cmds = r.pending_im_cmds.copy()
+  r.pending_im_cmds.clear()
+  let want_friends = r.im_friends_due
+  let want_inbox = r.im_inbox_due
+  let want_refresh = r.im_refresh_due
+  r.im_friends_due = false
+  r.im_inbox_due = false
+  r.im_refresh_due = false
+  if !there {
+    for cmd in cmds {
+      match cmd {
+        link_ui::Cmd::LookupHandle(_) =>
+          (r.emit)(link_ui::Ev::HydrateLookupResult(link_ui::HandleLookupResult::{ ..link_ui::empty_lookup_result(), error: "unavailable" }))
+        link_ui::Cmd::SetHandle(_) =>
+          (r.emit)(link_ui::Ev::HandleSaveDone(Err(link_ui::HandleSaveError::Unavailable)))
+        _ => (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::Why::Again)))
+      }
+    }
+    return ()
+  }
+  if !is_signed_in_monoid(r.state) { return () }
+  for cmd in cmds { handle_im_cmd(r, cmd) }
+  if want_refresh {
+    refresh_all(r, sync_inbox_too=want_inbox)
+  } else {
+    if want_friends { sync_im_friends(r) }
+    if want_inbox { sync_inbox(r) }
+  }
+}
+
+fn handle_im_cmd(r : WebRuntime, cmd : link_ui::Cmd) -> Unit {
+  // Hard Guest gate: never send signed-in-only IM requests from guest/unauthenticated state.
+  if !is_signed_in_monoid(r.state) {
+    return im_guest_reject(r, cmd)
+  }
+  match cmd {
+    link_ui::Cmd::LookupHandle(raw) => im_lookup_handle(r, raw)
+    link_ui::Cmd::SetHandle(raw) => im_set_handle(r, raw)
+    link_ui::Cmd::SendFriendRequest(target) => {
+      let clean = target.trim().to_string()
+      if clean == "" { return () }
+      let body = if is_uuid(clean) {
+        "{\"to_user_id\":\"" + clean + "\"}"
+      } else {
+        let h = im_norm_valid_handle(clean)
+        if h == "" { im_bad(r); return () }
+        "{\"handle\":\"" + h + "\"}"
+      }
+      im_call_refresh(r, "POST", "/api/v1/friends/requests", body)
+    }
+    link_ui::Cmd::AcceptFriendRequest(req_id, _) => {
+      let c = req_id.trim().to_string()
+      if c != "" { im_call_refresh(r, "POST", "/api/v1/friends/requests/" + c + "/accept", "") }
+    }
+    link_ui::Cmd::DeclineFriendRequest(req_id) => {
+      let c = req_id.trim().to_string()
+      if c != "" { im_call_refresh(r, "POST", "/api/v1/friends/requests/" + c + "/decline", "") }
+    }
+    link_ui::Cmd::RemoveFriend(peer_uid) => {
+      let clean = im_ascii_lower(peer_uid.trim().to_string())
+      if clean == "" { return () }
+      let gen = r.state_gen
+      api_request(r, "DELETE", "/api/v1/friends/" + clean, "", true, true, fn(st : Int, resp : String) -> Unit {
+        if gen != r.state_gen { return () }
+        if parse_http_status_ok(st) { (r.emit)(link_ui::Ev::FriendRemoved(clean)) } else { im_notice_err(r, st, resp) }
+      })
+    }
+    link_ui::Cmd::CreateFriendInvite => {
+      let gen = r.state_gen
+      api_request(r, "POST", "/api/v1/friends/invites", "{\"ttl_ms\":86400000}", true, true, fn(st : Int, resp : String) -> Unit {
+        if gen != r.state_gen { return () }
+        if !parse_http_status_ok(st) { im_notice_err(r, st, resp); return () }
+        let j = json::parse(resp).unwrap_or(json::Json::null())
+        let id = j.get_str("invite_id").unwrap_or("")
+        let tok = j.get_str("invite_token").unwrap_or("")
+        if id == "" || tok == "" { return () }
+        let url = "monoidlink://friend/" + id + "?token=" + tok + "&inviter=" + r.state.user_id + "&dev=" + r.state.device_id + "&exp=" + json_get_i64_any(j, "expires_at_ms").to_string() + "#r=" + r.state.root_id_b64
+        (r.emit)(link_ui::Ev::HydrateFriendInvite(url))
+      })
+    }
+    link_ui::Cmd::AcceptFriendInvite(url) => im_accept_friend_invite(r, url)
+    link_ui::Cmd::OpenDirectChat(peer_uid) => {
+      let clean = im_ascii_lower(peer_uid.trim().to_string())
+      if clean != "" && clean != r.state.user_id { im_create_channel(r, "direct", "", [clean]) }
+    }
+    link_ui::Cmd::CreateGroupChat(title, member_uids) => {
+      let clean_title = match check_group_title(title) {
+        Some(t) => t
+        None => { im_bad(r); return () }
+      }
+      let extra = im_unique_other_uids(r.state.user_id, member_uids)
+      if extra.length() >= 1 && extra.length() < 100 {
+        im_create_channel(r, "group", clean_title, extra)
+      } else {
+        im_bad(r)
+      }
+    }
+    link_ui::Cmd::AddGroupMembers(cid, member_uids) => im_add_group_members(r, cid, member_uids)
+    link_ui::Cmd::RenameChannel(cid, title) => im_rename_channel(r, cid, title)
+    link_ui::Cmd::MarkChannelRead(cid, seq) => im_mark_channel_read(r, cid, seq)
+    _ => ()
+  }
+}
+
+fn im_lookup_handle(r : WebRuntime, raw : String) -> Unit {
+  let h = im_norm_valid_handle(raw)
+  if h == "" {
+    (r.emit)(link_ui::Ev::HydrateLookupResult(link_ui::HandleLookupResult::{ ..link_ui::empty_lookup_result(), error: "invalid_handle" }))
+    return ()
+  }
+  let gen = r.state_gen
+  api_request(r, "GET", "/api/v1/users/lookup?handle=" + h, "", true, true, fn(st : Int, body : String) -> Unit {
+    if gen != r.state_gen { return () }
+    if !parse_http_status_ok(st) {
+      (r.emit)(link_ui::Ev::HydrateLookupResult(link_ui::HandleLookupResult::{ ..link_ui::empty_lookup_result(), error: parse_error_code(body) }))
+      return ()
+    }
+    let j = json::parse(body).unwrap_or(json::Json::null())
+    let head = j.get_str("keychain_head").unwrap_or("")
+    let kh = if head != "" { head } else { j.get_str("keychain_head_hash").unwrap_or("") }
+    (r.emit)(link_ui::Ev::HydrateLookupResult(link_ui::HandleLookupResult::{
+      found: true,
+      user_id: j.get_str("user_id").unwrap_or(""),
+      handle: j.get_str("handle").unwrap_or(h),
+      display_name: j.get_str("display_name").unwrap_or(h),
+      keychain_head: kh,
+      error: "",
+    }))
+  })
+}
+
+fn im_set_handle(r : WebRuntime, raw : String) -> Unit {
+  let h = im_norm_valid_handle(raw)
+  if h == "" { (r.emit)(link_ui::Ev::HandleSaveDone(Err(link_ui::HandleSaveError::Format))); return () }
+  let gen = r.state_gen
+  let body = "{\"handle\":\"" + h + "\"}"
+  api_request(r, "PUT", "/api/v1/me/handle", body, true, true, fn(st : Int, resp : String) -> Unit {
+    if gen != r.state_gen { return () }
+    if parse_http_status_ok(st) {
+      let saved = json::parse(resp).unwrap_or(json::Json::null()).get_str("handle").unwrap_or(h)
+      (r.emit)(link_ui::Ev::HydrateProfile(saved, r.state.display_name))
+      (r.emit)(link_ui::Ev::HandleSaveDone(Ok(saved)))
+      return ()
+    }
+    let code = parse_error_code(resp)
+    let err = if st == 0 { link_ui::HandleSaveError::Offline }
+      else if st == 401 || st == 403 { link_ui::HandleSaveError::SignedOut }
+      else if code == "handle_taken" || st == 409 { link_ui::HandleSaveError::Taken }
+      else if code == "handle_reserved" { link_ui::HandleSaveError::Reserved }
+      else if code == "invalid_handle" || st == 400 { link_ui::HandleSaveError::Format }
+      else { link_ui::HandleSaveError::Unavailable }
+    (r.emit)(link_ui::Ev::HandleSaveDone(Err(err)))
+  })
+}
+
+fn im_accept_friend_invite(r : WebRuntime, url : String) -> Unit {
+  let prefix = "monoidlink://friend/"
+  if !url.starts_with(prefix) { im_bad(r); return () }
+  let rest = url.slice(prefix.length(), url.length())
+  let q_idx = rest.index_of("?")
+  if q_idx <= 0 { im_bad(r); return () }
+  let inv_id = rest.slice(0, q_idx)
+  let h_idx = rest.index_of("#")
+  let query = rest.slice(q_idx + 1, if h_idx > q_idx { h_idx } else { rest.length() })
+  let t_idx = if query.starts_with("token=") {
+    6
+  } else {
+    let p = query.index_of("&token=")
+    if p < 0 { im_bad(r); return () }
+    p + 7
+  }
+  let after_t = query.slice(t_idx, query.length())
+  let amp = after_t.index_of("&")
+  let token = if amp >= 0 { after_t.slice(0, amp) } else { after_t }
+  if token == "" { im_bad(r); return () }
+  let body = json_str(json::Json::obj([("invite_id", json::Json::str(inv_id)), ("invite_token", json::Json::str(token))]))
+  im_call_refresh(r, "POST", "/api/v1/friends/accept", body)
+}
+
+fn sync_im_friends(r : WebRuntime) -> Unit {
+  if !is_signed_in_monoid(r.state) || r.state.session_token == "" { return () }
+  let gen = r.state_gen
+  api_request(r, "GET", "/api/v1/friends", "", true, true, fn(st : Int, body : String) -> Unit {
+    if gen != r.state_gen || !parse_http_status_ok(st) { return () }
+    for item in json::parse(body).unwrap_or(json::Json::null()).get_array("friends").unwrap_or([]) {
+      let uid = item.get_str("user_id").unwrap_or("")
+      if uid == "" { continue }
+      let dn = item.get_str("display_name").unwrap_or("")
+      let h = item.get_str("handle").unwrap_or("")
+      (r.emit)(link_ui::Ev::HydrateFriend(link_ui::FriendPeer::{
+        user_id: uid,
+        label: if dn != "" { dn } else if h != "" { "@" + h } else { uid },
+        root_short: item.get_str("root_id").unwrap_or(""),
+        safety_number: "",
+        handle: h,
+        display_name: dn,
+        verified: false,
+        verified_face_to_face: false,
+        created_at_ms: json_get_i64_any(item, "created_at_ms"),
+      }))
+    }
+  })
+  api_request(r, "GET", "/api/v1/friends/requests", "", true, true, fn(st : Int, body : String) -> Unit {
+    if gen != r.state_gen || !parse_http_status_ok(st) { return () }
+    let j = json::parse(body).unwrap_or(json::Json::null())
+    for pair in [("incoming", true), ("outgoing", false)] {
+      let incoming = pair.1
+      let pfx = if incoming { "from_" } else { "to_" }
+      for item in j.get_array(pair.0).unwrap_or([]) {
+        let req_id = item.get_str("request_id").unwrap_or("")
+        if req_id == "" { continue }
+        (r.emit)(link_ui::Ev::HydrateFriendRequest(link_ui::FriendRequest::{
+          request_id: req_id,
+          user_id: item.get_str(pfx + "user_id").unwrap_or(""),
+          handle: item.get_str(pfx + "handle").unwrap_or(""),
+          display_name: item.get_str(pfx + "display_name").unwrap_or(""),
+          from_root_id: if incoming { item.get_str("from_root_id").unwrap_or("") } else { "" },
+          incoming,
+          created_at_ms: json_get_i64_any(item, "created_at_ms"),
+        }))
+      }
+    }
+  })
+}
+
+fn im_create_channel(r : WebRuntime, chat_type : String, title : String, extra_uids : Array[String]) -> Unit {
+  let gen = r.state_gen
+  let req_device_id = r.state.device_id
+  let my_uid = r.state.user_id
+  let my_root = b64u_or_empty(r.state.root_id_b64)
+  if my_uid == "" || my_root.length() != 32 {
+    (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFirst))
+    return ()
+  }
+  let all_uids : Array[String] = [my_uid]
+  for u in extra_uids { all_uids.push(u) }
+  ensure_fresh_member_chains_for_write(
+    r, "", all_uids, [(my_uid, my_root)], [],
+    fn(chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+      if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) { return () }
+      let my_chain = match find_verified_chain_in(chains, my_uid, my_root) {
+        Some(c) => c
+        None => { (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::DeviceUnknown)); return () }
+      }
+      let extra_members : Array[(String, Bytes)] = []
+      for u in extra_uids {
+        for vc in chains {
+          if vc.user_id == u && vc.chain.root_id.length() == 32 {
+            extra_members.push((u, vc.chain.root_id))
+            break
+          }
+        }
+      }
+      if extra_members.length() != extra_uids.length() { im_notice_err(r, 404, ""); return () }
+      let cid = match new_uuid_v4(r.page.randoms()) { Ok(id) => id; Err(_) => return () }
+      let k_epoch = match r.page.random(32) { Ok(b) => b; Err(_) => return () }
+      let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) { Ok(b) => b; Err(_) => { wipe(k_epoch); return () } }
+      let built = build_signed_im_channel_create(cid, my_uid, r.state.device_id, my_root, my_chain.head_seq, sk_sign, k_epoch, extra_members, chains, r.page.now())
+      wipe(sk_sign)
+      let (create_entry, create_hash, adds, roster, recips) = match built {
+        Ok(t) => t
+        Err(e) => { wipe(k_epoch); (r.emit)(link_ui::Ev::StatusNotice(notice_for_box_too_old(r.page, e, link_ui::Notice::Unlisted(e)))); return () }
+      }
+      let peer_uid0 = if extra_members.length() > 0 { extra_members[0].0 } else { "" }
+      let people = build_room_people(roster, my_root, r.state.display_name, peer_uid0, "")
+      let boxes_j = match epoch_boxes_json_arr(r.page.randoms(), cid, 1L, k_epoch, recips, roster, chains, people) {
+        Ok(b) => b
+        Err(e) => { wipe(k_epoch); (r.emit)(link_ui::Ev::StatusNotice(notice_for_box_too_old(r.page, e, link_ui::Notice::Unlisted(e)))); return () }
+      }
+      let create_j = match roster_entry_json_obj(create_entry, create_hash) { Ok(j) => j; Err(_) => { wipe(k_epoch); return () } }
+      let adds_j : Array[json::Json] = []
+      let all_hashes : Array[Bytes] = [create_hash]
+      for pair in adds {
+        if roster_entry_json_obj(pair.0, pair.1) is Ok(j) { adds_j.push(j) } else { wipe(k_epoch); return () }
+        all_hashes.push(pair.1)
+      }
+      let member_ids_j : Array[json::Json] = []
+      for u in all_uids { member_ids_j.push(json::Json::str(u)) }
+      let k_b64 = b64u(k_epoch)
+      wipe(k_epoch)
+      let body = json_str(json::Json::obj([
+        ("channel_id", json::Json::str(cid)),
+        ("kind", json::Json::str("chat")),
+        ("mode", json::Json::str("persistent")),
+        ("title", json::Json::str(title)),
+        ("chat_type", json::Json::str(chat_type)),
+        ("member_user_ids", json::Json::arr(member_ids_j)),
+        ("for_join_link", json::Json::bool(false)),
+        ("from_start", json::Json::bool(false)),
+        ("roster_entry", create_j),
+        ("initial_member_adds", json::Json::arr(adds_j)),
+        ("epoch_boxes", json::Json::arr(boxes_j)),
+      ]))
+      api_request(r, "POST", "/api/v1/channels", body, true, true, fn(st : Int, resp : String) -> Unit {
+        if gen != r.state_gen { return () }
+        if !parse_http_status_ok(st) { im_notice_err(r, st, resp); return () }
+        let j = json::parse(resp).unwrap_or(json::Json::null())
+        let resp_cid = j.get_str("channel_id").unwrap_or(cid)
+        let read_seq = json_get_i64_any(j, "read_seq")
+        let ct = link_ui::parse_chat_type(chat_type)
+        if j.get_bool("existing").unwrap_or(false) {
+          (r.emit)(link_ui::Ev::ChannelChatType(resp_cid, ct))
+          if read_seq > 0L { im_save_read(r, resp_cid, read_seq) }
+          if r.state.find_channel(resp_cid) is Some(ec) {
+            ec.chat_type = chat_type
+            r.state.upsert_channel(ec)
+            save_state(r)
+          }
+          im_sync_or_claim(r, resp_cid)
+          (r.emit)(link_ui::Ev::SelectChannel(resp_cid))
+          return ()
+        }
+        let ch = StoredChannel::{
+          ..StoredChannel::bare(resp_cid),
+          title,
+          for_join_link: false,
+          made_by_me: true,
+          creator_root_id_b64: b64u(my_root),
+          peer_user_id: if chat_type == "direct" { peer_uid0 } else { "" },
+          peer_root_id_b64: if chat_type == "direct" && extra_members.length() > 0 { b64u(extra_members[0].1) } else { "" },
+          roster_seq: roster.roster_seq,
+          roster_head_b64: b64u(roster.head_hash),
+          current_epoch: 1L,
+          join_epoch: 1L,
+          epoch_keys: [EpochKeyEntry::{ epoch_id: 1L, key_b64: k_b64 }],
+          chat_type,
+          read_seq,
+        }
+        put_verified_roster(r, resp_cid, roster)
+        put_verified_roster_hashes(r, resp_cid, all_hashes)
+        persist_roster_heads(ch, all_hashes)
+        r.state.upsert_channel(ch)
+        save_state(r)
+        emit_channel(r, ch)
+        (r.emit)(link_ui::Ev::ChannelChatType(resp_cid, ct))
+        if title != "" { (r.emit)(link_ui::Ev::ChannelRenamed(resp_cid, title)) }
+        (r.emit)(link_ui::Ev::SelectChannel(resp_cid))
+      })
+    },
+    fn(err_msg : String) -> Unit {
+      if gen == r.state_gen { (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err_msg))) }
+    },
+  )
+}
+
+fn im_add_group_members(r : WebRuntime, cid : String, member_uids : ImmArray[String]) -> Unit {
+  let ch = match r.state.find_channel(cid) {
+    Some(c) if c.chat_type == "group" && !c.for_join_link => c
+    _ => { im_bad(r); return () }
+  }
+  let _ = ch
+  let to_add = im_unique_other_uids(r.state.user_id, member_uids)
+  if to_add.length() == 0 { return () }
+  let gen = r.state_gen
+  let req_device_id = r.state.device_id
+  let my_uid = r.state.user_id
+  let my_root = b64u_or_empty(r.state.root_id_b64)
+  let fetch_uids : Array[String] = [my_uid]
+  for u in to_add { fetch_uids.push(u) }
+  ensure_fresh_member_chains_for_write(
+    r, cid, fetch_uids, [(my_uid, my_root)], [],
+    fn(chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+      if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) { return () }
+      let pairs : Array[(String, Bytes)] = []
+      for u in to_add {
+        for vc in chains {
+          if vc.user_id == u && vc.chain.root_id.length() == 32 {
+            pairs.push((u, vc.chain.root_id))
+            break
+          }
+        }
+      }
+      if pairs.length() != to_add.length() { im_notice_err(r, 404, ""); return () }
+      im_add_group_members_seq(r, cid, pairs, 0)
+    },
+    fn(err_msg : String) -> Unit {
+      if gen == r.state_gen { (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err_msg))) }
+    },
+  )
+}
+
+fn im_add_group_members_seq(r : WebRuntime, cid : String, pairs : Array[(String, Bytes)], idx : Int) -> Unit {
+  if idx >= pairs.length() { return () }
+  let (uid, root) = pairs[idx]
+  commit_roster_change(
+    r, cid, RosterChangeKind::AddPerson(uid, root), 0,
+    fn(_next_rs : link_core::RosterState) -> Unit { im_add_group_members_seq(r, cid, pairs, idx + 1) },
+    fn(st : Int, resp : String) -> Unit { im_notice_err(r, st, resp) },
+  )
+}
+
+fn im_rename_channel(r : WebRuntime, cid : String, title : String) -> Unit {
+  let clean_title = match check_group_title(title) {
+    Some(t) => t
+    None => { im_bad(r); return () }
+  }
+  let gen = r.state_gen
+  let body = json_str(json::Json::obj([("title", json::Json::str(clean_title))]))
+  api_request(r, "PATCH", "/api/v1/channels/" + cid, body, true, true, fn(st : Int, resp : String) -> Unit {
+    if gen != r.state_gen { return () }
+    if !parse_http_status_ok(st) { im_notice_err(r, st, resp); return () }
+    im_save_title(r, cid, json::parse(resp).unwrap_or(json::Json::null()).get_str("title").unwrap_or(clean_title))
+  })
+}
+
+fn im_mark_channel_read(r : WebRuntime, cid : String, seq : Int64) -> Unit {
+  if cid == "" || seq <= 0L { return () }
+  let known = match r.state.find_channel(cid) { Some(ch) => ch.read_seq; None => 0L }
+  if seq <= known { return () }
+  let gen = r.state_gen
+  api_request(r, "POST", "/api/v1/channels/" + cid + "/read", "{\"read_seq\":" + seq.to_string() + "}", true, true, fn(st : Int, resp : String) -> Unit {
+    if gen != r.state_gen || !parse_http_status_ok(st) { return () }
+    let srv_seq = json_get_i64_any(json::parse(resp).unwrap_or(json::Json::null()), "read_seq")
+    im_save_read(r, cid, if srv_seq > seq { srv_seq } else { seq })
+  })
+}
+
+fn apply_channel_im_meta(r : WebRuntime, ch : StoredChannel, info : json::Json) -> Unit {
+  let mut changed = false
+  let ct_raw = info.get_str("chat_type").unwrap_or("")
+  if ct_raw != "" && ct_raw != ch.chat_type {
+    ch.chat_type = ct_raw
+    changed = true
+  }
+  let read_seq = json_get_i64_any(info, "read_seq")
+  if read_seq > ch.read_seq {
+    ch.read_seq = read_seq
+    changed = true
+  }
+  let srv_title = info.get_str("title").unwrap_or("")
+  if ch.chat_type == "group" && srv_title != "" && srv_title != ch.title {
+    ch.title = srv_title
+    changed = true
+    (r.emit)(link_ui::Ev::ChannelRenamed(ch.channel_id, srv_title))
+  }
+  if changed {
+    r.state.upsert_channel(ch)
+    save_state(r)
+  }
+  if ch.chat_type != "pair" {
+    (r.emit)(link_ui::Ev::ChannelChatType(ch.channel_id, link_ui::parse_chat_type(ch.chat_type)))
+  }
+  if ch.read_seq > 0L { (r.emit)(link_ui::Ev::ChannelReadUpdated(ch.channel_id, ch.read_seq)) }
+}
+
+fn apply_inbox_event(r : WebRuntime, ev : json::Json) -> Unit {
+  let kind = ev.get_str("kind").unwrap_or("")
+  let cid = ev.get_str("channel_id").unwrap_or("")
+  let payload = ev.get("payload").unwrap_or(json::Json::null())
+  match kind {
+    "channel.upsert" => if cid != "" { im_sync_or_claim(r, cid) }
+    "channel.message_hint" => if cid != "" { sync_channel(r, cid, fn(_ok : Bool) { () }) }
+    "channel.meta" => if cid != "" {
+      let title = payload.get_str("title").unwrap_or("")
+      if title != "" { im_save_title(r, cid, title) }
+      im_sync_or_claim(r, cid)
+    }
+    "channel.removed" => if cid != "" { purge_deleted_channel(r, cid) }
+    "channel.read" => {
+      let rseq = json_get_i64_any(payload, "read_seq")
+      if cid != "" && rseq > 0L { im_save_read(r, cid, rseq) }
+    }
+    "friend.request" | "friend.accepted" => sync_im_friends(r)
+    "friend.removed" => {
+      let peer = payload.get_str("peer_user_id").unwrap_or(ev.get_str("actor_user_id").unwrap_or(""))
+      if peer != "" { (r.emit)(link_ui::Ev::FriendRemoved(peer)) }
+    }
+    _ => ()
+  }
+}
+
+fn handle_ws_inbox_frame(r : WebRuntime, j : json::Json) -> Unit {
+  if !is_signed_in_monoid(r.state) { return () }
+  let seq = json_get_i64_any(j, "seq")
+  if seq > 0L && seq <= r.state.inbox_seq { return () }
+  apply_inbox_event(r, j)
+  if seq > r.state.inbox_seq {
+    r.state.inbox_seq = seq
+    save_state(r)
+  }
+  (r.emit)(link_ui::Ev::InboxSynced(r.state.inbox_seq, false))
+}
+
+fn sync_inbox(r : WebRuntime) -> Unit {
+  if !is_signed_in_monoid(r.state) || r.state.session_token == "" { return () }
+  let gen = r.state_gen
+  api_request(r, "GET", "/api/v1/me/inbox?after_seq=" + r.state.inbox_seq.to_string() + "&limit=200", "", true, true, fn(st : Int, body : String) -> Unit {
+    if gen != r.state_gen || !parse_http_status_ok(st) { return () }
+    let j = json::parse(body).unwrap_or(json::Json::null())
+    let next_after = json_get_i64_any(j, "next_after_seq")
+    let mut max_seq = r.state.inbox_seq
+    if j.get_bool("resync_required").unwrap_or(false) {
+      if next_after > max_seq { max_seq = next_after }
+      r.state.inbox_seq = max_seq
+      save_state(r)
+      (r.emit)(link_ui::Ev::InboxSynced(max_seq, true))
+      refresh_all(r, sync_inbox_too=false)
+      return ()
+    }
+    for ev in j.get_array("events").unwrap_or([]) {
+      let s = json_get_i64_any(ev, "seq")
+      if s > 0L && s <= r.state.inbox_seq { continue }
+      apply_inbox_event(r, ev)
+      if s > max_seq { max_seq = s }
+    }
+    if next_after > max_seq { max_seq = next_after }
+    if max_seq > r.state.inbox_seq {
+      r.state.inbox_seq = max_seq
+      save_state(r)
+    }
+    (r.emit)(link_ui::Ev::InboxSynced(r.state.inbox_seq, false))
+  })
+}
